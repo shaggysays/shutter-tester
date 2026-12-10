@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+shots/
+settings.json
+shutter_gui.log
+build/
+dist/
+*.spec

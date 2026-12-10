@@ -1,0 +1,70 @@
+﻿# Shutter Tester
+
+Check a camera's shutter speeds with nothing but a microphone.
+
+Shutter Tester listens to the shutter firing, finds each mechanical click (mirror up, first curtain, second curtain, mirror down) and measures the time between the curtain clicks. It then compares that time with the speed set on the camera and tells you how far off it is, in stops. It is useful for checking a film camera before you load it, after a service, or when buying one second-hand.
+
+## Features
+
+- **Auto-trigger.** Arm it, fire the shutter, and the shot is captured. It measures the room noise first, so it won't trigger on background sound.
+- **Waveform view.** Each detected click is marked, and the measured span is shaded green, amber or red.
+- **Override the click pair.** If the detector picks the wrong pair of clicks, select the right two and it recalculates.
+- **Detector tuning.** Adjust the detector and re-analyze the same shot without firing again.
+- **History.** Every shot this session is listed, coloured by verdict. Each one is saved as a WAV, so you can check it in Audacity, and logged to a CSV.
+- **Audio inputs.** Works with ASIO interfaces, as well as WASAPI, MME and WDM-KS inputs, at sample rates up to 192 kHz.
+- **Open WAV.** Analyzes an existing recording.
+- **Command line.** The same tester runs without the GUI.
+
+## Download
+
+Get `ShutterTester-<version>-win64.zip` from [Releases](../../releases). Unzip it anywhere you can write to, then run `ShutterTester.exe`. Python is not needed.
+
+Settings, saved shots (`shots\`) and the log (`shutter_gui.log`) are kept next to the exe.
+
+## How to test a camera
+
+1. Put the microphone as close to the shutter as you can. For a film camera, open the back and point the mic at the curtains. A clip-on or contact mic works best.
+2. Pick your input, channel and sample rate. 96 kHz or higher gives the best timing.
+3. Set the camera's speed, type the same speed into **Speed** (for example `1/60`, or `?` if you don't know it), and press **Arm** (or Enter).
+4. Fire the shutter. You get the measured time, the error in stops and a verdict:
+   - **OK**: within 1/3 stop
+   - **MARGINAL**: within 2/3 stop
+   - **OFF**: more than 2/3 stop. *Slow* overexposes, *fast* underexposes.
+5. Step to the next speed with ◀ ▶ and repeat. Tick **Re-arm after each shot** to fire several shots in a row at the same speed.
+
+**On accuracy.** Above about 1/250 the curtain clicks overlap in a focal-plane shutter, so acoustic results at fast speeds are rough. For those speeds, an optical tester (light sensor) is the better tool.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| A **"Select ASIO Driver"** window appears on first start | Some ASIO wrapper drivers ask this once for each new program. Pick your interface's driver. |
+| "Invalid sample rate" | The driver doesn't support that rate (ASIO4ALL often only runs at 44.1 or 48 kHz). Choose another rate. |
+| Too few clicks found | Move the mic closer. Or lower **Jump** or **Floor** and press **Re-analyze**. |
+| Too many clicks (echoes, ringing) | Raise **Hold-off** or **Jump**, or select the right pair by hand. |
+| Something else | Check `shutter_gui.log` next to the exe. |
+
+## Command line
+
+```
+python shutter_tester.py --list                         # list audio inputs
+python shutter_tester.py --device 16 --channel 0        # live testing
+python shutter_tester.py --file shot.wav --speed 1/60   # analyze a WAV
+```
+
+Run `python shutter_tester.py -h` to see the detector options.
+
+## Run or build from source
+
+Needs Python 3.10 or newer on Windows.
+
+```
+run_gui.bat     :: creates .venv, installs requirements, starts the GUI
+build.bat       :: builds dist\ShutterTester-<version>-win64.zip with PyInstaller
+```
+
+On other platforms: `pip install -r requirements.txt`, then `python shutter_gui.py`.
+
+## How it works
+
+The signal is high-pass filtered to remove handling noise and rumble. The tool then follows a 0.5 ms RMS envelope of the sound. A new click is a sudden rise in level, not just a loud moment, so a second click still registers while the first is still ringing. With four clicks (SLR: mirror, curtain, curtain, mirror) the middle pair is used. Otherwise it uses the pair of neighbouring clicks whose gap is closest to the nominal speed.

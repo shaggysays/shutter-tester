@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""
+Acoustic shutter speed tester.
+
+Listens on an audio input (ASIO supported on Windows), auto-triggers on the
+shutter click, finds the individual mechanical clicks (first curtain / second
+curtain / mirror), and reports the measured exposure vs. the nominal speed.
+
+Install:
+    pip install sounddevice soundfile numpy scipy
+
+Usage:
+    python shutter_tester.py --list                  # list audio devices
+    python shutter_tester.py --device 12 --channel 0 # live testing
+    python shutter_tester.py --file shot.wav --speed 1/60   # analyze a WAV
+
+Every live shot is saved as a WAV (open it in Audacity to double-check) and
+logged to shutter_log.csv.
+"""
+import os
+os.environ.setdefault("SD_ENABLE_ASIO", "1")  # load sounddevice's ASIO-enabled PortAudio on Windows
+
+import argparse
+import csv
+import datetime
+import math
+import queue
+import sys
+from pathlib import Path
+
+import numpy as np
+from scipy.ndimage import uniform_filter1d
+from scipy.signal import butter, sosfiltfilt
+
+
+# ---------------------------------------------------------------- helpers
+
+def parse_speed(s):
+    """'1/60' -> 0.01667, '2' or '2s' or '2"' -> 2.0"""
+    s = s.strip().lower().rstrip('s"')
+    if "/" in s:
+        n, d = s.split("/")
+        return float(n) / float(d)
+    return float(s)
+
+
+def fmt_speed(t):
+    if t >= 0.5:
+        return f'{t:.3g}s'
+    return f"1/{1 / t:.0f}"
+
+
+def fmt_ms(t):
+    return f"{t * 1000:.2f} ms"
+
+
+# ---------------------------------------------------------------- analysis
+
+def find_clicks(x, fs, args):
+    """Return list of (time_s, level_dBFS) for each distinct click onset."""
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim > 1:
+        x = x[:, 0]
+
+    # Remove rumble / handling noise; clicks are broadband and sharp.
+    sos = butter(4, args.highpass, "highpass", fs=fs, output="sos")
+    y = sosfiltfilt(sos, x)
+
+    # Short-term RMS envelope (~0.5 ms).
+    w = max(1, int(fs * 0.0005))
+    e = np.sqrt(uniform_filter1d(y * y, w))
+
+    # A new click = sudden jump in level (dB) over ~0.5 ms. A ringing tail
+    # only decays, so the next click still stands out even while it rings.
+    d = max(1, int(fs * 0.0005))
+    le = 20 * np.log10(e + 1e-12)
+    jump = np.zeros_like(le)
+    jump[d:] = le[d:] - le[:-d]
+
+    noise = np.median(e) + 1e-12
+    abs_thr = max(noise * args.floor, e.max() * args.rel)
+    cand = (e > abs_thr) & (jump > args.jump)
+
+    starts = np.flatnonzero(cand & ~np.concatenate([[False], cand[:-1]]))
+    holdoff = int(fs * args.holdoff / 1000)
+    peak_win = int(fs * 0.002)
+
+    clicks = []
+    last = -10 ** 12
+    for s in starts:
+        if s - last < holdoff:
+            continue
+        last = s
+        pk = np.abs(y[s:s + peak_win]).max()
+        clicks.append((s / fs, 20 * math.log10(pk + 1e-12)))
+    return clicks
+
+
+def pick_pair(clicks, nominal):
+    """Pick the pair of *neighbouring* clicks whose gap best matches the nominal
+    speed (on an SLR: mirror up, curtain 1, curtain 2, mirror down -> the
+    exposure is the neighbouring curtain pair). Without a nominal, use the
+    longest neighbouring gap."""
+    if len(clicks) < 2:
+        return None
+    if len(clicks) == 2:
+        return 0, 1
+    if len(clicks) == 4:          # classic SLR pattern: use the middle pair
+        return 1, 2
+    gaps = [clicks[k + 1][0] - clicks[k][0] for k in range(len(clicks) - 1)]
+    if nominal is None:
+        k = int(np.argmax(gaps))
+    else:
+        k = min(range(len(gaps)), key=lambda k: abs(math.log2(gaps[k] / nominal)))
+    return k, k + 1
+
+
+def evaluate(clicks, pair, nominal):
+    """Measured time, error in stops and verdict for a chosen pair of clicks."""
+    res = dict(clicks=clicks, pair=pair, nominal=nominal, measured=None,
+               stops=None, verdict=None, direction=None, notes=[])
+    if pair is None:
+        res["notes"].append("Need at least 2 clicks. Move the mic closer, or lower floor / jump.")
+        return res
+    i, j = pair
+    measured = abs(clicks[j][0] - clicks[i][0])
+    res["measured"] = measured
+    if nominal and measured > 0:
+        stops = math.log2(measured / nominal)
+        a = abs(stops)
+        res["stops"] = stops
+        res["verdict"] = "OK" if a <= 1 / 3 else "MARGINAL" if a <= 2 / 3 else "OFF"
+        res["direction"] = "slow (overexposes)" if stops > 0 else "fast (underexposes)"
+        if a > 1:
+            res["notes"].append("Big error - the right click may be missing. Check the WAV.")
+        if nominal < 1 / 250:
+            res["notes"].append("Above ~1/250 the clicks overlap; treat acoustic results as rough.")
+    return res
+
+
+def analyze(x, fs, nominal, args):
+    clicks = find_clicks(x, fs, args)
+    return evaluate(clicks, pick_pair(clicks, nominal), nominal)
+
+
+def report(x, fs, nominal, args):
+    res = analyze(x, fs, nominal, args)
+    clicks = res["clicks"]
+    print(f"\n  Clicks found: {len(clicks)}")
+    t0 = clicks[0][0] if clicks else 0
+    for k, (t, db) in enumerate(clicks):
+        print(f"    #{k + 1}: +{fmt_ms(t - t0):>11}   peak {db:6.1f} dBFS")
+
+    if res["pair"] is None:
+        print("  ! " + res["notes"][0])
+        return None
+
+    i, j = res["pair"]
+    measured = res["measured"]
+    print(f"\n  Using clicks #{i + 1} -> #{j + 1}")
+    print(f"  Measured: {fmt_ms(measured)}  ({fmt_speed(measured)})")
+    if res["stops"] is not None:
+        print(f"  Nominal:  {fmt_ms(nominal)}  ({fmt_speed(nominal)})")
+        print(f"  Error:    {res['stops']:+.2f} stops, {res['direction']}  ->  {res['verdict']}")
+    for n in res["notes"]:
+        print(f"  ! {n}")
+    return measured, res["stops"]
+
+
+# ---------------------------------------------------------------- audio I/O
+
+def open_stream(sd, args, fs, callback):
+    info = sd.query_devices(args.device, "input")
+    api = sd.query_hostapis(info["hostapi"])["name"]
+    kw = dict(device=args.device, samplerate=fs, dtype="float32", callback=callback)
+    if "ASIO" in api:
+        kw.update(channels=1, extra_settings=sd.AsioSettings(channel_selectors=[args.channel]))
+        pick = lambda block: block[:, 0]
+    else:
+        kw.update(channels=args.channel + 1)
+        pick = lambda block: block[:, args.channel]
+    return sd.InputStream(**kw), pick, info["name"], api
+
+
+PRE_TRIGGER = 0.05  # seconds of audio kept before the trigger
+
+
+class Cancelled(Exception):
+    pass
+
+
+def capture(sd, args, fs, window, stop=None, on_armed=None, on_level=None):
+    """Wait for a click above the trigger level, return pre + post audio.
+
+    stop:     optional threading.Event; setting it raises Cancelled.
+    on_armed: called with the trigger level (dBFS) once armed.
+    on_level: called with each block's peak level (dBFS).
+    """
+    q = queue.Queue()
+    stream, pick, _, _ = open_stream(sd, args, fs, lambda d, f, t, s: q.put(d.copy()))
+    pre_n = int(fs * PRE_TRIGGER)
+    post_n = int(fs * window)
+
+    def get():
+        while True:
+            if stop is not None and stop.is_set():
+                raise Cancelled()
+            try:
+                b = pick(q.get(timeout=0.1))
+            except queue.Empty:
+                continue
+            if on_level is not None:
+                on_level(20 * math.log10(float(np.abs(b).max()) + 1e-12))
+            return b
+
+    with stream:
+        # Measure the quiet room for 0.5 s to set the trigger.
+        quiet, got = [], 0
+        while got < fs * 0.5:
+            b = get()
+            quiet.append(b)
+            got += len(b)
+        quiet_peak = float(np.abs(np.concatenate(quiet)).max())
+        trig = max(10 ** (args.trigger / 20), quiet_peak * 4)
+        trig_db = 20 * math.log10(trig)
+        if on_armed is not None:
+            on_armed(trig_db)
+        else:
+            print(f"  Armed (trigger {trig_db:.1f} dBFS) - fire the shutter.")
+
+        pre = np.zeros(0, dtype=np.float32)
+        while True:
+            b = get()
+            hit = np.flatnonzero(np.abs(b) > trig)
+            if hit.size:
+                buf = [np.concatenate([pre, b[:hit[0]]])[-pre_n:], b[hit[0]:]]
+                got = len(buf[1])
+                break
+            pre = np.concatenate([pre, b])[-pre_n:]
+
+        while got < post_n:
+            b = get()
+            buf.append(b)
+            got += len(b)
+
+    return np.concatenate(buf)[: pre_n + post_n]
+
+
+def capture_window(nominal):
+    """Seconds to record after the trigger."""
+    return 2.0 if nominal is None else max(0.5, nominal * 1.5 + 0.4)
+
+
+def default_args(**kw):
+    """Detector / capture settings with the CLI defaults (for use as a library)."""
+    import types
+    d = dict(device=None, channel=0, rate=96000, trigger=-30.0, highpass=1000.0,
+             jump=6.0, floor=8.0, rel=0.05, holdoff=1.0)
+    d.update(kw)
+    return types.SimpleNamespace(**d)
+
+
+def live(args):
+    import sounddevice as sd
+    import soundfile as sf
+
+    if args.device is None:
+        sys.exit("Pick a device with --device (see --list).")
+    fs = args.rate
+    _, _, name, api = open_stream(sd, args, fs, None)
+    print(f"Input: {name} [{api}], channel {args.channel}, {fs} Hz")
+
+    outdir = Path(args.out)
+    outdir.mkdir(exist_ok=True)
+    log = Path("shutter_log.csv")
+    new_log = not log.exists()
+
+    last = None
+    while True:
+        s = input("\nSpeed (e.g. 1/60, 1, Enter = repeat last, ? = unknown, q = quit): ").strip()
+        if s.lower() == "q":
+            break
+        if s == "":
+            if last is None:
+                continue
+            s = last
+        last = s
+        try:
+            nominal = None if s == "?" else parse_speed(s)
+        except ValueError:
+            print("  Couldn't read that speed.")
+            continue
+
+        x = capture(sd, args, fs, capture_window(nominal))
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        tag = "unknown" if nominal is None else s.replace("/", "-")
+        wav = outdir / f"shot_{stamp}_{tag}.wav"
+        sf.write(wav, x, fs)
+
+        res = report(x, fs, nominal, args)
+        print(f"  Saved {wav}")
+
+        with log.open("a", newline="") as f:
+            w = csv.writer(f)
+            if new_log:
+                w.writerow(["time", "nominal", "nominal_ms", "measured_ms", "error_stops", "wav"])
+                new_log = False
+            w.writerow([
+                stamp, s,
+                f"{nominal * 1000:.3f}" if nominal else "",
+                f"{res[0] * 1000:.3f}" if res else "",
+                f"{res[1]:+.3f}" if res and res[1] is not None else "",
+                str(wav),
+            ])
+
+
+def analyze_file(args):
+    import soundfile as sf
+    x, fs = sf.read(args.file)
+    if x.ndim > 1:
+        x = x[:, args.channel]
+    nominal = parse_speed(args.speed) if args.speed else None
+    print(f"{args.file}: {len(x) / fs:.2f} s @ {fs} Hz")
+    report(x, fs, nominal, args)
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    p = argparse.ArgumentParser(description="Acoustic camera shutter speed tester")
+    p.add_argument("--list", action="store_true", help="list audio devices and exit")
+    p.add_argument("--device", type=lambda v: int(v) if v.isdigit() else v, help="input device index or name")
+    p.add_argument("--channel", type=int, default=0, help="input channel (0-based)")
+    p.add_argument("--rate", type=int, default=96000, help="sample rate (default 96000)")
+    p.add_argument("--file", help="analyze a WAV file instead of live input")
+    p.add_argument("--speed", help="nominal speed for --file mode, e.g. 1/60")
+    p.add_argument("--out", default="shots", help="folder for saved WAVs")
+    p.add_argument("--trigger", type=float, default=-30, help="min trigger level, dBFS")
+    # detector tuning
+    p.add_argument("--highpass", type=float, default=1000, help="high-pass cutoff Hz")
+    p.add_argument("--jump", type=float, default=6.0, help="min level jump (dB) to count as a new click")
+    p.add_argument("--floor", type=float, default=8.0, help="min level as multiple of noise floor")
+    p.add_argument("--rel", type=float, default=0.05, help="min level as fraction of loudest click")
+    p.add_argument("--holdoff", type=float, default=1.0, help="min ms between clicks")
+    args = p.parse_args()
+
+    if args.list:
+        import sounddevice as sd
+        apis = sd.query_hostapis()
+        for i, d in enumerate(sd.query_devices()):
+            if d["max_input_channels"] > 0:
+                print(f"{i:3d}  [{apis[d['hostapi']]['name']}]  {d['name']}  ({d['max_input_channels']} in)")
+        return
+
+    if args.file:
+        analyze_file(args)
+    else:
+        live(args)
+
+
+if __name__ == "__main__":
+    main()
