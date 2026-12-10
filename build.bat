@@ -12,5 +12,6 @@ for /f "tokens=2 delims==\" %%v in ('findstr /b "__version__" shutter_gui.py') d
 set VER=%VER: =%
 set VER=%VER:"=%
 copy /y README.md dist\ShutterTester\README.md >nul
+copy /y LICENSE dist\ShutterTester\LICENSE.txt >nul
 powershell -NoProfile -Command "Compress-Archive -Force -Path dist\ShutterTester -DestinationPath dist\ShutterTester-%VER%-win64.zip"
 echo Built dist\ShutterTester-%VER%-win64.zip

@@ -68,3 +68,7 @@ On other platforms: `pip install -r requirements.txt`, then `python shutter_gui.
 ## How it works
 
 The signal is high-pass filtered to remove handling noise and rumble. The tool then follows a 0.5 ms RMS envelope of the sound. A new click is a sudden rise in level, not just a loud moment, so a second click still registers while the first is still ringing. With four clicks (SLR: mirror, curtain, curtain, mirror) the middle pair is used. Otherwise it uses the pair of neighbouring clicks whose gap is closest to the nominal speed.
+
+## License
+
+[MIT](LICENSE): free to use, modify and share.
