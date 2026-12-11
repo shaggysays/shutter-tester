@@ -30,7 +30,7 @@ matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 # Packaged builds keep settings, shots and the log next to the .exe.
 HERE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -513,7 +513,9 @@ class App:
                 elif kind == "armed":
                     db, warn = val
                     log.info("Armed, trigger %.1f dBFS%s", db, f" ({warn})" if warn else "")
-                    self.status.set(f"ARMED (trigger {db:.1f} dBFS) - fire the shutter.  Esc cancels."
+                    self.finish_btn.configure(state="normal")
+                    self.status.set(f"ARMED (trigger {db:.1f} dBFS) - fire the shutter.  Esc cancels, "
+                                    f"F keeps the last {st.HISTORY:.0f} s if it didn't trigger."
                                     + (f"   ! {warn}" if warn else ""))
                 elif kind == "shot":
                     self.idle()
@@ -572,9 +574,10 @@ class App:
             c.create_line(px(db), 13, px(db), 16, fill="#888")
 
     def finish_now(self):
-        if self.recording:
+        if self.worker and self.worker.is_alive() and not self.monitoring:
             self.finish.set()
-            self.status.set("Finishing…")
+            self.status.set("Finishing…" if self.recording
+                            else f"Finishing… keeping the last {st.HISTORY:.0f} s of audio.")
 
     def idle(self):
         self.recording = False

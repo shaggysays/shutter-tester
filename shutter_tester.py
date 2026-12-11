@@ -262,6 +262,7 @@ def monitor(sd, args, fs, stop, on_level):
 
 
 MIN_AFTER = 0.2  # always record at least this long after the trigger
+HISTORY = 10.0  # finishing before the trigger fires keeps this much recent audio
 
 
 def capture_limits(nominal, args):
@@ -281,6 +282,7 @@ def capture(sd, args, fs, nominal, stop=None, finish=None, on_armed=None, on_lev
 
     stop:         optional threading.Event; setting it raises Cancelled (audio discarded).
     finish:       optional threading.Event; setting it ends the recording now, keeping it.
+                  Set before the trigger fires, it returns the last HISTORY seconds.
     on_armed:     called with (trigger level dBFS, warning or None) once armed.
     on_level:     called with each block's peak level (dBFS).
     on_triggered: called with the quiet time (s) that will end the recording.
@@ -326,13 +328,22 @@ def capture(sd, args, fs, nominal, stop=None, finish=None, on_armed=None, on_lev
                 print(f"  ! {warn}")
 
         pre = np.zeros(pre_n, dtype=np.float32)  # zero-padded so the trigger is always at PRE_TRIGGER
+        hist, hist_n, keep_n = [], 0, int(fs * HISTORY)  # rolling audio for a manual finish
         while True:
+            if finish is not None and finish.is_set():
+                # Finished before the trigger fired (shot too quiet to trigger):
+                # keep the last HISTORY seconds so the shot isn't lost.
+                return np.concatenate(hist)[-keep_n:] if hist else pre
             b = get()
             hit = np.flatnonzero(np.abs(b) > trig)
             if hit.size:
                 buf = [np.concatenate([pre, b[:hit[0]]])[-pre_n:], b[hit[0]:]]
                 break
             pre = np.concatenate([pre, b])[-pre_n:]
+            hist.append(b)
+            hist_n += len(b)
+            while hist_n - len(hist[0]) >= keep_n:
+                hist_n -= len(hist.pop(0))
 
         if on_triggered is not None:
             on_triggered(quiet_s)
