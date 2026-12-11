@@ -14,6 +14,7 @@ import ctypes
 import datetime
 import json
 import logging
+import math
 import queue
 import re
 import sys
@@ -40,7 +41,8 @@ logging.basicConfig(filename=LOG, level=logging.INFO, encoding="utf-8",
 log = logging.getLogger("shutter")
 sys.excepthook = lambda *e: log.critical("Unhandled error", exc_info=e)
 
-SPEEDS = ["?", "8", "4", "2", "1", "1/2", "1/4", "1/8", "1/15", "1/30", "1/60",
+AUTO = "auto"  # speed not known: measure, then guess the closest marked speed
+SPEEDS = [AUTO, "8", "4", "2", "1", "1/2", "1/4", "1/8", "1/15", "1/30", "1/60",
           "1/125", "1/250", "1/500", "1/1000", "1/2000"]
 RATES = ["44100", "48000", "88200", "96000", "176400", "192000"]
 DETECTOR = [  # (field, label, tooltip-ish hint)
@@ -222,8 +224,8 @@ class App:
 
         cl = ttk.LabelFrame(right, text="Clicks  (select two to override)", padding=4)
         cl.pack(fill="both", expand=True, pady=8)
-        self.clicks = ttk.Treeview(cl, columns=("n", "t", "db"), show="headings", height=6)
-        for c, txt, w in (("n", "#", 40), ("t", "Time", 110), ("db", "Peak dBFS", 90)):
+        self.clicks = ttk.Treeview(cl, columns=("n", "t", "db", "gap"), show="headings", height=6)
+        for c, txt, w in (("n", "#", 30), ("t", "Time", 85), ("db", "Peak", 55), ("gap", "Gap to next", 130)):
             self.clicks.heading(c, text=txt)
             self.clicks.column(c, width=w, anchor="center")
         self.clicks.tag_configure("pair", background="#d6e9ff")
@@ -321,8 +323,8 @@ class App:
 
     def parse_speed_box(self):
         s = self.speed.get().strip()
-        if s in ("", "?"):
-            return "?", None
+        if s.lower() in ("", "?", AUTO):
+            return AUTO, None
         return s, st.parse_speed(s)
 
     def step_speed(self, step):
@@ -482,7 +484,7 @@ class App:
                 st.fmt_ms(m) if m else "—",
                 st.fmt_speed(m) if m else "—",
                 f"{r['stops']:+.2f}" if r.get("stops") is not None else "—",
-                r.get("verdict") or ("no pair" if not m else "—"))
+                r.get("verdict") or ("no pair" if not m else f"≈ {r['guess'][0]}" if r.get("guess") else "—"))
 
     def add_history(self, shot):
         self.shots.append(shot)
@@ -539,11 +541,11 @@ class App:
         stamp = Path(path).stem
         if m:
             stamp = m.group(1)
-            self.speed.set("?" if m.group(2) == "unknown" else m.group(2).replace("-", "/"))
+            self.speed.set(AUTO if m.group(2) == "unknown" else m.group(2).replace("-", "/"))
         try:
             speed, nominal = self.parse_speed_box()
         except (ValueError, ZeroDivisionError):
-            speed, nominal = "?", None
+            speed, nominal = AUTO, None
         shot = Shot(x, fs, speed, nominal, wav=Path(path), stamp=stamp)
         self.analyze_shot(shot)
         self.add_history(shot)
@@ -561,23 +563,39 @@ class App:
             self.r_measured.configure(text=f"{st.fmt_ms(m)}   ({st.fmt_speed(m)})")
         else:
             self.r_measured.configure(text="no pair found")
+        g = r.get("guess")
+        guess_txt = f"Closest marked speed: {g[0]}  ({g[2]:+.2f} stops from it)" if g else ""
         if shot.nominal:
-            self.r_nominal.configure(text=f"Nominal: {st.fmt_ms(shot.nominal)}  ({st.fmt_speed(shot.nominal)})")
+            self.r_nominal.configure(text=f"Set to: {st.fmt_ms(shot.nominal)}  ({st.fmt_speed(shot.nominal)})")
         else:
-            self.r_nominal.configure(text="Nominal: unknown")
+            self.r_nominal.configure(text="Speed not set (auto)")
         if r["stops"] is not None:
-            self.r_error.configure(text=f"Error: {r['stops']:+.2f} stops, {r['direction']}")
+            err = f"Error: {r['stops']:+.2f} stops, {r['direction']}"
+            # mention the guess too when it isn't the speed that was set
+            if g and abs(math.log2(g[1] / shot.nominal)) > 0.1:
+                err += "\n" + guess_txt
+            self.r_error.configure(text=err)
         else:
-            self.r_error.configure(text="")
-        self.r_verdict.configure(text=r["verdict"] or "—", bg=VERDICT_COLORS.get(r["verdict"], "#777"))
+            self.r_error.configure(text=guess_txt)
+        if r["verdict"]:
+            self.r_verdict.configure(text=r["verdict"], bg=VERDICT_COLORS[r["verdict"]])
+        elif g:
+            self.r_verdict.configure(text=f"≈ {g[0]}", bg="#3a5f9e")
+        else:
+            self.r_verdict.configure(text="—", bg=VERDICT_COLORS[None])
         self.r_notes.configure(text="\n".join(r["notes"]))
 
         self._ignore_clicks = True
         self.clicks.delete(*self.clicks.get_children())
         t0 = r["clicks"][0][0] if r["clicks"] else 0
         pair = r["pair"] or ()
-        for k, (t, db) in enumerate(r["clicks"]):
-            self.clicks.insert("", "end", iid=str(k), values=(k + 1, "+" + st.fmt_ms(t - t0), f"{db:.1f}"),
+        cl = r["clicks"]
+        for k, (t, db) in enumerate(cl):
+            gap = ""
+            if k + 1 < len(cl):
+                d = cl[k + 1][0] - t
+                gap = f"{st.fmt_ms(d)}  ~{st.nearest_marked(d)[0]}"
+            self.clicks.insert("", "end", iid=str(k), values=(k + 1, "+" + st.fmt_ms(t - t0), f"{db:.1f}", gap),
                                tags=("pair",) if k in pair else ())
         self.root.after_idle(lambda: setattr(self, "_ignore_clicks", False))
         self.plot(shot)

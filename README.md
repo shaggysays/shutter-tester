@@ -8,6 +8,7 @@ Shutter Tester listens to the shutter firing, finds each mechanical click (mirro
 
 - **Auto-trigger.** Arm it, fire the shutter, and the shot is captured. It measures the room noise first, so it won't trigger on background sound.
 - **Waveform view.** Each detected click is marked, and the measured span is shaded green, amber or red.
+- **Unknown speeds.** In `auto` mode it guesses the closest marked speed, which is handy for fixed-speed and point-and-shoot cameras. The clicks list shows the gap between each click and the next, and the speed that gap would mean.
 - **Override the click pair.** If the detector picks the wrong pair of clicks, select the right two and it recalculates.
 - **Detector tuning.** Adjust the detector and re-analyze the same shot without firing again.
 - **History.** Every shot this session is listed, coloured by verdict. Each one is saved as a WAV, so you can check it in Audacity, and logged to a CSV.
@@ -25,7 +26,7 @@ Settings, saved shots (`shots\`) and the log (`shutter_gui.log`) are kept next t
 
 1. Put the microphone as close to the shutter as you can. For a film camera, open the back and point the mic at the curtains. A clip-on or contact mic works best.
 2. Pick your input, channel and sample rate. 96 kHz or higher gives the best timing.
-3. Set the camera's speed, type the same speed into **Speed** (for example `1/60`, or `?` if you don't know it), and press **Arm** (or Enter).
+3. Set the camera's speed, type the same speed into **Speed** (for example `1/60`), and press **Arm** (or Enter). If you don't know the speed, as with a fixed-speed camera, leave **Speed** on `auto`. It then reports the closest marked speed, for example "≈ 1/125", instead of a verdict.
 4. Fire the shutter. You get the measured time, the error in stops and a verdict:
    - **OK**: within 1/3 stop
    - **MARGINAL**: within 2/3 stop
@@ -67,7 +68,7 @@ On other platforms: `pip install -r requirements.txt`, then `python shutter_gui.
 
 ## How it works
 
-The signal is high-pass filtered to remove handling noise and rumble. The tool then follows a 0.5 ms RMS envelope of the sound. A new click is a sudden rise in level, not just a loud moment, so a second click still registers while the first is still ringing. With four clicks (SLR: mirror, curtain, curtain, mirror) the middle pair is used. Otherwise it uses the pair of neighbouring clicks whose gap is closest to the nominal speed.
+The signal is high-pass filtered to remove handling noise and rumble. The tool then follows a 0.5 ms RMS envelope of the sound. A new click is a sudden rise in level, not just a loud moment, so a second click still registers while the first is still ringing. With two clicks (a leaf shutter opening and closing), those two are used. With four clicks (SLR: mirror, curtain, curtain, mirror) the middle pair is used. In both cases the speed you set has no effect on which clicks are measured. With any other count, it uses the pair of neighbouring clicks whose gap is closest to the speed you set, or the longest gap in `auto` mode. The app warns you when that happens, so you can check the gaps and pick the pair yourself.
 
 ## License
 

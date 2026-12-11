@@ -115,9 +115,21 @@ def pick_pair(clicks, nominal):
     return k, k + 1
 
 
+# Full-stop speeds as marked on shutter dials.
+MARKED = ["30", "15", "8", "4", "2", "1", "1/2", "1/4", "1/8", "1/15", "1/30", "1/60",
+          "1/125", "1/250", "1/500", "1/1000", "1/2000", "1/4000", "1/8000"]
+
+
+def nearest_marked(t):
+    """Closest marked speed to a measured time: (label, seconds, error in stops)."""
+    label = min(MARKED, key=lambda m: abs(math.log2(t / parse_speed(m))))
+    return label, parse_speed(label), math.log2(t / parse_speed(label))
+
+
 def evaluate(clicks, pair, nominal):
-    """Measured time, error in stops and verdict for a chosen pair of clicks."""
-    res = dict(clicks=clicks, pair=pair, nominal=nominal, measured=None,
+    """Measured time, error in stops and verdict for a chosen pair of clicks.
+    Always includes 'guess': the closest marked speed to what was measured."""
+    res = dict(clicks=clicks, pair=pair, nominal=nominal, measured=None, guess=None,
                stops=None, verdict=None, direction=None, notes=[])
     if pair is None:
         res["notes"].append("Need at least 2 clicks. Move the mic closer, or lower floor / jump.")
@@ -125,6 +137,12 @@ def evaluate(clicks, pair, nominal):
     i, j = pair
     measured = abs(clicks[j][0] - clicks[i][0])
     res["measured"] = measured
+    if measured > 0:
+        res["guess"] = nearest_marked(measured)
+    if len(clicks) not in (2, 4):
+        how = "the longest gap" if nominal is None else "the gap closest to the speed you set"
+        res["notes"].append(f"{len(clicks)} clicks found, so the pair is a guess ({how}). "
+                            "Check the gaps in the clicks list.")
     if nominal and measured > 0:
         stops = math.log2(measured / nominal)
         a = abs(stops)
@@ -149,7 +167,11 @@ def report(x, fs, nominal, args):
     print(f"\n  Clicks found: {len(clicks)}")
     t0 = clicks[0][0] if clicks else 0
     for k, (t, db) in enumerate(clicks):
-        print(f"    #{k + 1}: +{fmt_ms(t - t0):>11}   peak {db:6.1f} dBFS")
+        gap = ""
+        if k + 1 < len(clicks):
+            g = clicks[k + 1][0] - t
+            gap = f"   gap to next {fmt_ms(g):>11} (~{nearest_marked(g)[0]})"
+        print(f"    #{k + 1}: +{fmt_ms(t - t0):>11}   peak {db:6.1f} dBFS{gap}")
 
     if res["pair"] is None:
         print("  ! " + res["notes"][0])
@@ -159,6 +181,9 @@ def report(x, fs, nominal, args):
     measured = res["measured"]
     print(f"\n  Using clicks #{i + 1} -> #{j + 1}")
     print(f"  Measured: {fmt_ms(measured)}  ({fmt_speed(measured)})")
+    if res["guess"]:
+        g = res["guess"]
+        print(f"  Closest marked speed: {g[0]}  ({g[2]:+.2f} stops from it)")
     if res["stops"] is not None:
         print(f"  Nominal:  {fmt_ms(nominal)}  ({fmt_speed(nominal)})")
         print(f"  Error:    {res['stops']:+.2f} stops, {res['direction']}  ->  {res['verdict']}")
