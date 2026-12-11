@@ -29,7 +29,7 @@ matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # Packaged builds keep settings, shots and the log next to the .exe.
 HERE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
