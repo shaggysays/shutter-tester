@@ -211,19 +211,41 @@ def open_stream(sd, args, fs, callback):
     return sd.InputStream(**kw), pick, info["name"], api
 
 
-PRE_TRIGGER = 0.05  # seconds of audio kept before the trigger
+PRE_TRIGGER = 0.05   # seconds of audio kept before the trigger
+SETTLE = 0.15        # seconds ignored after the input opens (start-up pops)
+CALIBRATE = 0.5      # seconds of room noise measured to set the trigger
+MAX_TRIGGER_DB = -6  # the trigger is never set above this, so it can always be reached
+STALL = 2.0          # seconds without any audio before giving up
 
 
 class Cancelled(Exception):
     pass
 
 
+def trigger_level(quiet, min_db):
+    """Trigger threshold from room noise: (level, dBFS, warning or None).
+
+    Uses the 99th percentile of the noise rather than its loudest moment, so a
+    knock, a pop or an early shutter click during calibration can't push the
+    trigger out of reach. It is also capped at MAX_TRIGGER_DB."""
+    a = np.abs(quiet)
+    noise = float(np.percentile(a, 99)) if a.size else 0.0
+    trig = min(max(10 ** (min_db / 20), noise * 6), 10 ** (MAX_TRIGGER_DB / 20))
+    warn = None
+    if a.size and a.max() >= 0.98:
+        warn = "The input hit full scale while measuring the room. If it triggers on noise, turn the gain down."
+    elif noise * 6 > 10 ** (MAX_TRIGGER_DB / 20):
+        warn = "The room or the input is very noisy; it may trigger early. Try less gain or a quieter spot."
+    return trig, 20 * math.log10(trig), warn
+
+
 def capture(sd, args, fs, window, stop=None, on_armed=None, on_level=None):
     """Wait for a click above the trigger level, return pre + post audio.
 
     stop:     optional threading.Event; setting it raises Cancelled.
-    on_armed: called with the trigger level (dBFS) once armed.
+    on_armed: called with (trigger level dBFS, warning or None) once armed.
     on_level: called with each block's peak level (dBFS).
+    Raises RuntimeError if the input stops delivering audio.
     """
     q = queue.Queue()
     stream, pick, _, _ = open_stream(sd, args, fs, lambda d, f, t, s: q.put(d.copy()))
@@ -231,31 +253,38 @@ def capture(sd, args, fs, window, stop=None, on_armed=None, on_level=None):
     post_n = int(fs * window)
 
     def get():
+        waited = 0.0
         while True:
             if stop is not None and stop.is_set():
                 raise Cancelled()
             try:
                 b = pick(q.get(timeout=0.1))
             except queue.Empty:
+                waited += 0.1
+                if waited >= STALL:
+                    raise RuntimeError(
+                        f"No audio from the input for {STALL:.0f} s. It may be in use by another "
+                        f"program, or not support {fs} Hz. Try another sample rate.")
                 continue
             if on_level is not None:
                 on_level(20 * math.log10(float(np.abs(b).max()) + 1e-12))
             return b
 
     with stream:
-        # Measure the quiet room for 0.5 s to set the trigger.
+        # Let the input settle, then measure the quiet room to set the trigger.
         quiet, got = [], 0
-        while got < fs * 0.5:
+        while got < fs * (SETTLE + CALIBRATE):
             b = get()
             quiet.append(b)
             got += len(b)
-        quiet_peak = float(np.abs(np.concatenate(quiet)).max())
-        trig = max(10 ** (args.trigger / 20), quiet_peak * 4)
-        trig_db = 20 * math.log10(trig)
+        quiet = np.concatenate(quiet)[int(fs * SETTLE):]
+        trig, trig_db, warn = trigger_level(quiet, args.trigger)
         if on_armed is not None:
-            on_armed(trig_db)
+            on_armed(trig_db, warn)
         else:
             print(f"  Armed (trigger {trig_db:.1f} dBFS) - fire the shutter.")
+            if warn:
+                print(f"  ! {warn}")
 
         pre = np.zeros(0, dtype=np.float32)
         while True:

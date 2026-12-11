@@ -398,7 +398,7 @@ class App:
         self.stop = threading.Event()
         stop = self.stop
         self.arm_btn.configure(text="Cancel  (Esc)")
-        self.status.set("Measuring room noise…")
+        self.status.set("Measuring room noise… wait for ARMED before firing.")
 
         def run():
             import sounddevice as sd
@@ -409,7 +409,7 @@ class App:
                      args.rate, speed)
             try:
                 x = st.capture(sd, args, args.rate, st.capture_window(nominal), stop=stop,
-                               on_armed=lambda db: self.uiq.put(("armed", db)),
+                               on_armed=lambda db, warn: self.uiq.put(("armed", (db, warn))),
                                on_level=lambda db: self.uiq.put(("level", db)))
                 self.uiq.put(("shot", Shot(x, args.rate, speed, nominal)))
             except st.Cancelled:
@@ -437,8 +437,10 @@ class App:
                 if kind == "level":
                     level = val
                 elif kind == "armed":
-                    log.info("Armed, trigger %.1f dBFS", val)
-                    self.status.set(f"ARMED (trigger {val:.1f} dBFS) - fire the shutter.  Esc cancels.")
+                    db, warn = val
+                    log.info("Armed, trigger %.1f dBFS%s", db, f" ({warn})" if warn else "")
+                    self.status.set(f"ARMED (trigger {db:.1f} dBFS) - fire the shutter.  Esc cancels."
+                                    + (f"   ! {warn}" if warn else ""))
                 elif kind == "shot":
                     self.idle()
                     self.on_shot(val)
