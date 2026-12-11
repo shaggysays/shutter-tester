@@ -29,12 +29,13 @@ Settings, saved shots (`shots\`) and the log (`shutter_gui.log`) are kept next t
 
 1. Put the microphone as close to the shutter as you can. For a film camera, open the back and point the mic at the curtains. A clip-on or contact mic works best.
 2. Pick your input, channel and sample rate. 96 kHz or higher gives the best timing.
-3. Set the camera's speed, type the same speed into **Speed** (for example `1/60`), and press **Arm** (or Enter). If you don't know the speed, as with a fixed-speed camera, leave **Speed** on `auto`. It then reports the closest marked speed, for example "≈ 1/125", instead of a verdict.
-4. Fire the shutter. You get the measured time, the error in stops and a verdict:
+3. Press **Monitor input** and fire a few test shots. Set the **gain knob on your audio interface** so the peaks land in the green zone (−12 to −6 dBFS) and the **CLIP** light stays off. You set the gain on the interface, not in the app, because clipping happens inside the interface before the app receives the sound. Shots that clip are marked "clipped", because the distortion produces false clicks.
+4. Set the camera's speed, type the same speed into **Speed** (for example `1/60`), and press **Arm** (or Enter). If you don't know the speed, as with a fixed-speed camera, leave **Speed** on `auto`. It then reports the closest marked speed, for example "≈ 1/125", instead of a verdict.
+5. Fire the shutter. You get the measured time, the error in stops and a verdict:
    - **OK**: within 1/3 stop
    - **MARGINAL**: within 2/3 stop
    - **OFF**: more than 2/3 stop. *Slow* overexposes, *fast* underexposes.
-5. Step to the next speed with ◀ ▶ and repeat. Tick **Re-arm after each shot** to fire several shots in a row at the same speed.
+6. Step to the next speed with ◀ ▶ and repeat. Tick **Re-arm after each shot** to fire several shots in a row at the same speed.
 
 **On accuracy.** Above about 1/250 the curtain clicks overlap in a focal-plane shutter, so acoustic results at fast speeds are rough. For those speeds, an optical tester (light sensor) is the better tool.
 

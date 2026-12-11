@@ -239,6 +239,28 @@ def trigger_level(quiet, min_db):
     return trig, 20 * math.log10(trig), warn
 
 
+CLIP = 0.98  # sample magnitude treated as clipped (full scale)
+
+
+def monitor(sd, args, fs, stop, on_level):
+    """Report the input's peak level (dBFS) per block until stop is set, without recording."""
+    q = queue.Queue()
+    stream, pick, _, _ = open_stream(sd, args, fs, lambda d, f, t, s: q.put(d.copy()))
+    with stream:
+        waited = 0.0
+        while not stop.is_set():
+            try:
+                b = pick(q.get(timeout=0.1))
+            except queue.Empty:
+                waited += 0.1
+                if waited >= STALL:
+                    raise RuntimeError(f"No audio from the input for {STALL:.0f} s. It may be in use "
+                                       f"by another program, or not support {fs} Hz.")
+                continue
+            waited = 0.0
+            on_level(20 * math.log10(float(np.abs(b).max()) + 1e-12))
+
+
 def capture(sd, args, fs, window, stop=None, on_armed=None, on_level=None):
     """Wait for a click above the trigger level, return pre + post audio.
 

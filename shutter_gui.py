@@ -54,7 +54,10 @@ DETECTOR = [  # (field, label, tooltip-ish hint)
     ("rel", "Rel (x loudest)", "minimum level as a fraction of the loudest click"),
     ("holdoff", "Hold-off (ms)", "minimum time between clicks"),
 ]
-PLAY_SPEEDS = ["1x", "1/2x", "1/4x", "1/8x", "1/16x", "1/32x"]
+METER_W = 220
+METER_DB = 60        # meter range: -60..0 dBFS
+GOOD_ZONE = (-12, -6)  # where shot peaks should land
+PLAY_SPEEDS =["1x", "1/2x", "1/4x", "1/8x", "1/16x", "1/32x"]
 MAX_PLAY_S = 90  # longest slowed-down playback, in seconds
 VERDICT_COLORS = {"OK": "#2e9e4f", "MARGINAL": "#d18b00", "OFF": "#c8372d", None: "#777777"}
 
@@ -144,10 +147,21 @@ class App:
         ttk.Combobox(inp, values=RATES, width=8, textvariable=self.rate).grid(
             row=1, column=3, sticky="w", padx=4, pady=(4, 0))
         ttk.Label(inp, text="Level").grid(row=2, column=0, sticky="w", pady=(4, 0))
-        self.meter = ttk.Progressbar(inp, maximum=60, length=220)
-        self.meter.grid(row=2, column=1, columnspan=3, sticky="we", padx=4, pady=(4, 0))
-        self.meter_lbl = ttk.Label(inp, text="", width=11)
-        self.meter_lbl.grid(row=2, column=4, columnspan=2, sticky="w", pady=(4, 0))
+        self.meter = tk.Canvas(inp, width=METER_W, height=16, bg="#222", highlightthickness=0)
+        self.meter.grid(row=2, column=1, columnspan=3, sticky="w", padx=4, pady=(4, 0))
+        self.clip_lbl = tk.Label(inp, text="CLIP", font=("Segoe UI", 8, "bold"), fg="#888", bg="#ddd", padx=4)
+        self.clip_lbl.grid(row=2, column=4, sticky="w", pady=(4, 0))
+        self.meter_lbl = ttk.Label(inp, text="", width=12)
+        self.meter_lbl.grid(row=2, column=5, sticky="w", pady=(4, 0))
+        self.mon_btn = ttk.Button(inp, text="Monitor input", command=self.toggle_monitor)
+        self.mon_btn.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.gain_hint = tk.Label(inp, text="Fire test shots and set the gain knob on your interface "
+                                            "so peaks land in the green zone.", fg="#555", anchor="w")
+        self.gain_hint.grid(row=3, column=2, columnspan=4, sticky="w", pady=(4, 0))
+        self.hold = (-120.0, 0.0)  # peak hold: (dBFS, time)
+        self.clip_until = 0.0
+        self.monitoring = False
+        self.draw_meter()
 
         # shot
         sh = ttk.LabelFrame(top, text="Shot", padding=6)
@@ -223,7 +237,7 @@ class App:
         left.add(hist, weight=2)
         cols = ("time", "nominal", "measured", "speed", "error", "verdict")
         self.hist = ttk.Treeview(hist, columns=cols, show="headings", height=6, selectmode="browse")
-        for c, w in zip(cols, (110, 70, 140, 80, 80, 90)):
+        for c, w in zip(cols, (100, 70, 130, 70, 70, 130)):
             self.hist.heading(c, text=c.capitalize())
             self.hist.column(c, width=w, anchor="center")
         for v, col in VERDICT_COLORS.items():
@@ -373,12 +387,64 @@ class App:
     # ------------------------------------------------------------ capture
 
     def toggle_arm(self):
-        if self.worker and self.worker.is_alive():
+        if self.worker and self.worker.is_alive() and not self.monitoring:
             self.cancel()
         else:
             self.arm()
 
+    def toggle_monitor(self):
+        if self.monitoring:
+            self.cancel()
+            return
+        if self.worker and self.worker.is_alive():
+            return  # armed: the meter is already live
+        try:
+            args = self.make_args()
+        except ValueError as e:
+            messagebox.showerror("Settings", str(e))
+            return
+        if args.device is None:
+            messagebox.showerror("Input", "Pick an input device first.")
+            return
+        self.stop = threading.Event()
+        stop = self.stop
+        self.monitoring = True
+        self.mon_btn.configure(text="Stop monitor")
+        self.status.set("Monitoring input. Fire test shots and adjust the gain knob on your interface.")
+
+        def work(sd):
+            st.monitor(sd, args, args.rate, stop, lambda db: self.uiq.put(("level", db)))
+            self.uiq.put(("monitor_off", None))
+        self.start_worker(work, "Monitor: device %s, channel %s, %s Hz" % (args.device, args.channel, args.rate))
+
+    def start_worker(self, work, what):
+        def run():
+            import sounddevice as sd
+            # ASIO drivers are COM objects: a thread that opens one must initialize COM
+            # first, or PortAudio fails with "Failed to load ASIO driver".
+            com = sys.platform == "win32" and ctypes.windll.ole32.CoInitializeEx(None, 2) in (0, 1)
+            log.info(what)
+            try:
+                work(sd)
+            except st.Cancelled:
+                log.info("Cancelled")
+                self.uiq.put(("cancelled", None))
+            except Exception as e:
+                log.exception("Audio failed")
+                self.uiq.put(("error", str(e)))
+            finally:
+                if com:
+                    ctypes.windll.ole32.CoUninitialize()
+
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
+
     def arm(self):
+        if self.monitoring:  # free the input first: ASIO allows one stream
+            self.cancel()
+            self.worker.join(timeout=2)
+            self.monitoring = False
+            self.mon_btn.configure(text="Monitor input")
         if self.worker and self.worker.is_alive():
             return
         try:
@@ -400,30 +466,13 @@ class App:
         self.arm_btn.configure(text="Cancel  (Esc)")
         self.status.set("Measuring room noise… wait for ARMED before firing.")
 
-        def run():
-            import sounddevice as sd
-            # ASIO drivers are COM objects: a thread that opens one must initialize COM
-            # first, or PortAudio fails with "Failed to load ASIO driver".
-            com = sys.platform == "win32" and ctypes.windll.ole32.CoInitializeEx(None, 2) in (0, 1)
-            log.info("Arming: device %s, channel %s, %s Hz, speed %s", args.device, args.channel,
-                     args.rate, speed)
-            try:
-                x = st.capture(sd, args, args.rate, st.capture_window(nominal), stop=stop,
-                               on_armed=lambda db, warn: self.uiq.put(("armed", (db, warn))),
-                               on_level=lambda db: self.uiq.put(("level", db)))
-                self.uiq.put(("shot", Shot(x, args.rate, speed, nominal)))
-            except st.Cancelled:
-                log.info("Cancelled")
-                self.uiq.put(("cancelled", None))
-            except Exception as e:
-                log.exception("Capture failed")
-                self.uiq.put(("error", str(e)))
-            finally:
-                if com:
-                    ctypes.windll.ole32.CoUninitialize()
-
-        self.worker = threading.Thread(target=run, daemon=True)
-        self.worker.start()
+        def work(sd):
+            x = st.capture(sd, args, args.rate, st.capture_window(nominal), stop=stop,
+                           on_armed=lambda db, warn: self.uiq.put(("armed", (db, warn))),
+                           on_level=lambda db: self.uiq.put(("level", db)))
+            self.uiq.put(("shot", Shot(x, args.rate, speed, nominal)))
+        self.start_worker(work, "Arming: device %s, channel %s, %s Hz, speed %s"
+                          % (args.device, args.channel, args.rate, speed))
 
     def cancel(self):
         if self.stop:
@@ -435,7 +484,13 @@ class App:
             while True:
                 kind, val = self.uiq.get_nowait()
                 if kind == "level":
-                    level = val
+                    level = val if level is None else max(level, val)  # loudest since last poll
+                elif kind == "monitor_off":
+                    self.monitoring = False
+                    self.mon_btn.configure(text="Monitor input")
+                    if not (self.worker and self.worker.is_alive()):  # not handed over to Arm
+                        self.idle()
+                        self.status.set("Monitor stopped.")
                 elif kind == "armed":
                     db, warn = val
                     log.info("Armed, trigger %.1f dBFS%s", db, f" ({warn})" if warn else "")
@@ -456,13 +511,52 @@ class App:
         except queue.Empty:
             pass
         if level is not None:
-            self.meter["value"] = max(0.0, min(60.0, level + 60))
-            self.meter_lbl.configure(text=f"{level:6.1f} dBFS")
+            self.update_meter(level)
         self.root.after(50, self.poll)
+
+    def update_meter(self, level):
+        now = time.monotonic()
+        if level >= self.hold[0] or now - self.hold[1] > 2.5:
+            self.hold = (level, now)
+        if level >= 20 * math.log10(st.CLIP):
+            self.clip_until = now + 2.0
+        self.draw_meter(level)
+        clipping = now < self.clip_until
+        self.clip_lbl.configure(bg="#c8372d" if clipping else "#ddd", fg="white" if clipping else "#888")
+        pk = self.hold[0]
+        self.meter_lbl.configure(text="silent" if pk < -100 else f"peak {pk:5.1f} dB")
+        if pk < -100:
+            msg, col = ("No signal at all on this channel: check the mic, the cable, "
+                        "and that Channel matches the input the mic is plugged into."), "#c8372d"
+        elif clipping:
+            msg, col = "CLIPPING: turn the gain knob on your interface down (or press its PAD switch).", "#c8372d"
+        elif pk > GOOD_ZONE[1] + 3:
+            msg, col = "Hot: turn the gain down a little.", "#d18b00"
+        elif pk >= GOOD_ZONE[0] - 6:
+            msg, col = "Good level.", "#2e9e4f"
+        elif pk > -40:
+            msg, col = "Quiet: turn the gain up, or move the mic closer.", "#d18b00"
+        else:
+            msg, col = "Fire a test shot: peaks should land in the green zone.", "#555"
+        self.gain_hint.configure(text=msg, fg=col)
+
+    def draw_meter(self, level=None):
+        c = self.meter
+        c.delete("all")
+        px = lambda db: max(0, min(METER_W, (db + METER_DB) / METER_DB * METER_W))
+        c.create_rectangle(px(GOOD_ZONE[0]), 0, px(GOOD_ZONE[1]), 16, fill="#1f4d2c", width=0)
+        if level is not None:
+            col = "#c8372d" if level >= -1 else "#d18b00" if level > GOOD_ZONE[1] + 3 else "#3cc464"
+            c.create_rectangle(0, 3, px(level), 13, fill=col, width=0)
+            c.create_line(px(self.hold[0]), 0, px(self.hold[0]), 16, fill="white", width=2)
+        for db in (-48, -36, -24, -12, -6):
+            c.create_line(px(db), 13, px(db), 16, fill="#888")
 
     def idle(self):
         self.arm_btn.configure(text="Arm  (Enter)")
-        self.meter["value"] = 0
+        self.mon_btn.configure(text="Monitor input")
+        self.monitoring = False
+        self.draw_meter()
         self.meter_lbl.configure(text="")
 
     # ------------------------------------------------------------ shots
@@ -490,6 +584,10 @@ class App:
         if shot.manual():  # hand-placed markers win over the detector
             shot.res = st.evaluate(shot.res["clicks"], None, shot.nominal, span=shot.marks)
         r = shot.res
+        shot.clipped = int(np.count_nonzero(np.abs(shot.x) >= st.CLIP))
+        if shot.clipped:
+            r["notes"].insert(0, f"This shot clipped ({shot.clipped} samples at full scale), so the "
+                                 "clicks may be wrong. Turn the gain knob on your interface down.")
         log.info("Analyzed %s: speed %s, %d clicks, pair %s, measured %s, stops %s, %s",
                  shot.wav, shot.speed, len(r["clicks"]), r["pair"],
                  f"{r['measured'] * 1000:.3f} ms" if r["measured"] else None,
@@ -520,7 +618,8 @@ class App:
                 (st.fmt_ms(m) + (" (manual)" if r.get("span") else "")) if m else "—",
                 st.fmt_speed(m) if m else "—",
                 f"{r['stops']:+.2f}" if r.get("stops") is not None else "—",
-                r.get("verdict") or ("no pair" if not m else f"≈ {r['guess'][0]}" if r.get("guess") else "—"))
+                (r.get("verdict") or ("no pair" if not m else f"≈ {r['guess'][0]}" if r.get("guess") else "—"))
+                + (" · clipped" if getattr(shot, "clipped", 0) else ""))
 
     def add_history(self, shot):
         self.shots.append(shot)
