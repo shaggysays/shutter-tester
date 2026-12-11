@@ -176,7 +176,9 @@ class App:
         ttk.Button(sh, text="◀", width=2, command=lambda: self.step_speed(-1)).grid(row=0, column=2)
         ttk.Button(sh, text="▶", width=2, command=lambda: self.step_speed(1)).grid(row=0, column=3)
         self.arm_btn = ttk.Button(sh, text="Arm  (Enter)", command=self.toggle_arm)
-        self.arm_btn.grid(row=1, column=0, columnspan=4, sticky="we", pady=(6, 0))
+        self.arm_btn.grid(row=1, column=0, columnspan=2, sticky="we", pady=(6, 0))
+        self.finish_btn = ttk.Button(sh, text="Finish  (F)", command=self.finish_now, state="disabled")
+        self.finish_btn.grid(row=1, column=2, columnspan=2, sticky="we", padx=(4, 0), pady=(6, 0))
         self.rearm = tk.BooleanVar(value=self.cfg["rearm"])
         ttk.Checkbutton(sh, text="Re-arm after each shot", variable=self.rearm).grid(
             row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
@@ -295,6 +297,8 @@ class App:
         ttk.Button(bf, text="Defaults", command=self.detector_defaults).pack(side="left", padx=(4, 0))
 
         root.bind("<space>", self.on_space)
+        root.bind("<KeyPress-f>", lambda e: None if isinstance(
+            e.widget, (tk.Entry, ttk.Entry, ttk.Combobox, ttk.Spinbox)) else self.finish_now())
         root.bind("<Return>", lambda e: self.toggle_arm())
         root.bind("<Escape>", lambda e: self.cancel())
 
@@ -392,7 +396,7 @@ class App:
     def toggle_arm(self):
         if self.worker and self.worker.is_alive() and not self.monitoring:
             if self.recording:
-                self.finish.set()  # end the recording now and keep it
+                self.finish_now()  # Enter while recording: stop now and keep it
             else:
                 self.cancel()
         else:
@@ -496,9 +500,10 @@ class App:
                     level = val if level is None else max(level, val)  # loudest since last poll
                 elif kind == "triggered":
                     self.recording = True
-                    self.arm_btn.configure(text="Finish now  (Enter)")
+                    self.arm_btn.configure(text="Cancel  (Esc)")
+                    self.finish_btn.configure(state="normal")
                     self.status.set(f"RECORDING - stops after {val:.2f} s of quiet.  "
-                                    "Enter = finish now, Esc = discard.")
+                                    "Finish (F or Enter) = stop now and keep it, Esc = discard.")
                 elif kind == "monitor_off":
                     self.monitoring = False
                     self.mon_btn.configure(text="Monitor input")
@@ -566,8 +571,14 @@ class App:
         for db in (-48, -36, -24, -12, -6):
             c.create_line(px(db), 13, px(db), 16, fill="#888")
 
+    def finish_now(self):
+        if self.recording:
+            self.finish.set()
+            self.status.set("Finishing…")
+
     def idle(self):
         self.recording = False
+        self.finish_btn.configure(state="disabled")
         self.arm_btn.configure(text="Arm  (Enter)")
         self.mon_btn.configure(text="Monitor input")
         self.monitoring = False
