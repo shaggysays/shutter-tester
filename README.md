@@ -9,7 +9,9 @@ Shutter Tester listens to the shutter firing, finds each mechanical click (mirro
 - **Auto-trigger.** Arm it, fire the shutter, and the shot is captured. It measures the room noise first, so it won't trigger on background sound.
 - **Waveform view.** Each detected click is marked, and the measured span is shaded green, amber or red.
 - **Unknown speeds.** In `auto` mode it guesses the closest marked speed, which is handy for fixed-speed and point-and-shoot cameras. The clicks list shows the gap between each click and the next, and the speed that gap would mean.
-- **Measure by hand.** If you can see the right points on the waveform, left-click the start and right-click the end, then drag either marker to fine-tune. Zoom in with the toolbar first for precision. **Clear markers** goes back to automatic detection.
+- **Zoom and pan the waveform.** Scroll the wheel to zoom around the cursor; Ctrl+wheel changes the height; drag with the middle button to pan; **Fit** shows the whole recording again. When you zoom in, the real samples are drawn.
+- **Listen to it.** **▶ Play view** (or Space) plays the part you're zoomed into, at 1× down to 1/32×, while a green playhead moves across the waveform. Slowed playback drops in pitch like a slowed-down tape, so each click becomes a separate thump. The volume is raised so quiet clicks can be heard.
+- **Measure by hand.** If you can see the right points on the waveform, left-click the start and right-click the end, then drag either marker to fine-tune. **Clear markers** goes back to automatic detection.
 - **Override the click pair.** If the detector picks the wrong pair of clicks, select the right two in the clicks list and it recalculates.
 - **Detector tuning.** Adjust the detector and re-analyze the same shot without firing again.
 - **History.** Every shot this session is listed, coloured by verdict. Each one is saved as a WAV, so you can check it in Audacity, and logged to a CSV.

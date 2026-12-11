@@ -19,6 +19,7 @@ import queue
 import re
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -53,6 +54,8 @@ DETECTOR = [  # (field, label, tooltip-ish hint)
     ("rel", "Rel (x loudest)", "minimum level as a fraction of the loudest click"),
     ("holdoff", "Hold-off (ms)", "minimum time between clicks"),
 ]
+PLAY_SPEEDS = ["1x", "1/2x", "1/4x", "1/8x", "1/16x", "1/32x"]
+MAX_PLAY_S = 90  # longest slowed-down playback, in seconds
 VERDICT_COLORS = {"OK": "#2e9e4f", "MARGINAL": "#d18b00", "OFF": "#c8372d", None: "#777777"}
 
 
@@ -109,6 +112,7 @@ class App:
         except ValueError:
             pass
         d.update(channel=self.channel.get(), rate=self.rate.get(), out=self.out.get(),
+                 play_speed=self.play_speed.get(),
                  speed=self.speed.get(), rearm=self.rearm.get(),
                  device_name=self.device_combo.get() or None)
         try:
@@ -190,16 +194,28 @@ class App:
         tb.update()
         tb.pack(side="bottom", fill="x")
         self.toolbar = tb
+        hint = ttk.Label(plot_frame, foreground="#555",
+                         text="Left-click = start marker · right-click = end marker · drag a marker to move it · "
+                              "wheel = zoom (Ctrl+wheel = height) · middle-drag = pan · Space = play")
         mk = ttk.Frame(plot_frame)
         mk.pack(side="bottom", fill="x")
-        ttk.Label(mk, foreground="#555",
-                  text="Measure by hand: left-click = start, right-click = end, drag a marker to move it. "
-                       "Zoom with the toolbar, then turn zoom off to place markers.").pack(side="left", padx=4)
+        hint.pack(side="bottom", fill="x", padx=4)
+        self.play_btn = ttk.Button(mk, text="▶ Play view", command=self.toggle_play)
+        self.play_btn.pack(side="left")
+        ttk.Label(mk, text="speed").pack(side="left", padx=(8, 2))
+        self.play_speed = tk.StringVar(value=self.cfg.get("play_speed", "1/8x"))
+        ttk.Combobox(mk, values=PLAY_SPEEDS, width=6, state="readonly",
+                     textvariable=self.play_speed).pack(side="left")
         ttk.Button(mk, text="Clear markers", command=self.clear_marks).pack(side="right")
-        self.drag = None  # index of the marker being dragged
+        ttk.Button(mk, text="Fit", command=self.fit_view).pack(side="right", padx=4)
+        self.drag = None   # index of the marker being dragged
+        self.pan = None    # (mouse x, xlim) while middle-dragging
+        self.art = {}      # plot artists that move without a full redraw
+        self.play_info = None
         self.canvas.mpl_connect("button_press_event", self.on_plot_press)
         self.canvas.mpl_connect("motion_notify_event", self.on_plot_motion)
         self.canvas.mpl_connect("button_release_event", self.on_plot_release)
+        self.canvas.mpl_connect("scroll_event", self.on_scroll)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self.draw_empty()
 
@@ -261,6 +277,7 @@ class App:
         ttk.Button(bf, text="Re-analyze", command=self.reanalyze).pack(side="left", expand=True, fill="x")
         ttk.Button(bf, text="Defaults", command=self.detector_defaults).pack(side="left", padx=(4, 0))
 
+        root.bind("<space>", self.on_space)
         root.bind("<Return>", lambda e: self.toggle_arm())
         root.bind("<Escape>", lambda e: self.cancel())
 
@@ -461,7 +478,7 @@ class App:
         self.write_log(outdir / "shutter_log.csv", shot)
         self.status.set(f"Saved {shot.wav}")
 
-    def analyze_shot(self, shot):
+    def analyze_shot(self, shot, keep_view=False):
         try:
             args = st.default_args(**self.detector_values())
         except ValueError as e:
@@ -475,7 +492,7 @@ class App:
                  shot.wav, shot.speed, len(r["clicks"]), r["pair"],
                  f"{r['measured'] * 1000:.3f} ms" if r["measured"] else None,
                  f"{r['stops']:+.3f}" if r["stops"] is not None else None, r["verdict"])
-        self.show(shot)
+        self.show(shot, keep_view=keep_view and shot is self.shot)
 
     def write_log(self, log, shot):
         r = shot.res
@@ -537,8 +554,7 @@ class App:
         except (ValueError, ZeroDivisionError):
             messagebox.showerror("Speed", f"Couldn't read the speed '{self.speed.get()}'.")
             return
-        self.analyze_shot(self.shot)
-        self.update_history(self.shot)
+        self.reanalyze_keep_view()
 
     def open_wav(self):
         import soundfile as sf
@@ -663,8 +679,12 @@ class App:
         return min(max(t, 0.0), len(self.shot.x) / self.shot.fs)
 
     def on_plot_press(self, event):
-        if (not self.shot or self.shot.res is None or event.inaxes is not self.ax
-                or self.toolbar.mode or event.button not in (1, 3)):
+        if not self.shot or self.shot.res is None or event.inaxes is not self.ax:
+            return
+        if event.button == 2:  # middle button: pan
+            self.pan = (event.x, self.ax.get_xlim())
+            return
+        if self.toolbar.mode or event.button not in (1, 3):
             return
         k = self._near_marker(event)
         if k is None:
@@ -674,26 +694,178 @@ class App:
         self.apply_marks(final=False)
 
     def on_plot_motion(self, event):
+        if self.pan is not None:
+            x0, (lo, hi) = self.pan
+            dx = (event.x - x0) * (hi - lo) / self.ax.bbox.width
+            self.set_view(lo - dx, hi - dx)
+            return
         if self.drag is None or event.inaxes is not self.ax or event.xdata is None:
             return
         self.shot.marks[self.drag] = self._event_time(event)
         self.apply_marks(final=False)
 
-    def on_plot_release(self, _event):
+    def on_plot_release(self, event):
+        if event.button == 2:
+            self.pan = None
+            return
         if self.drag is None:
             return
         self.drag = None
         self.apply_marks(final=True)
+
+    # ------------------------------------------------------------ zoom / pan
+
+    def full_range(self):
+        n = len(self.shot.x)
+        return self._ms(0.0), self._ms(n / self.shot.fs)
+
+    def set_view(self, lo, hi):
+        """Set the visible time range (ms), kept inside the recording."""
+        f0, f1 = self.full_range()
+        w = min(max(hi - lo, 0.02), f1 - f0)
+        lo = min(max(lo, f0), f1 - w)
+        self.ax.set_xlim(lo, lo + w)  # triggers redecimate()
+        self.canvas.draw_idle()
+
+    def on_scroll(self, event):
+        if not self.shot or self.shot.res is None or event.inaxes is not self.ax:
+            return
+        f = 1 / 1.25 if event.button == "up" else 1.25
+        ctrl = bool(getattr(event.guiEvent, "state", 0) & 0x0004)
+        if ctrl:  # zoom the height (amplitude)
+            _, h = self.ax.get_ylim()
+            self.ax.set_ylim(-h * f, h * f)
+            self.canvas.draw_idle()
+            return
+        lo, hi = self.ax.get_xlim()
+        c = event.xdata
+        self.set_view(c - (c - lo) * f, c + (hi - c) * f)
+
+    def fit_view(self):
+        if not self.shot or self.shot.res is None:
+            return
+        top = float(np.abs(self.shot.x).max()) or 1.0
+        self.ax.set_ylim(-top * 1.12, top * 1.12)
+        self.set_view(*self.full_range())
+
+    def redecimate(self):
+        """Redraw the waveform for the visible range: min/max per pixel column when
+        zoomed out, the real samples when zoomed in."""
+        line = self.art.get("wave")
+        if line is None or not self.shot:
+            return
+        x, fs = self.shot.x, self.shot.fs
+        lo, hi = self.ax.get_xlim()
+        i0 = max(0, int((lo / 1000 + st.PRE_TRIGGER) * fs) - 2)
+        i1 = min(len(x), int((hi / 1000 + st.PRE_TRIGGER) * fs) + 3)
+        if i1 - i0 < 2:
+            line.set_data([], [])
+            return
+        bins = max(500, int(self.ax.bbox.width * 1.5))
+        seg = x[i0:i1]
+        if len(seg) <= bins * 2:
+            t = self._ms(np.arange(i0, i1) / fs)
+            line.set_data(t, seg)
+        else:
+            step = len(seg) // bins
+            m = len(seg) // step
+            r = seg[: m * step].reshape(m, step)
+            t = np.repeat(self._ms((i0 + np.arange(m) * step) / fs), 2)
+            line.set_data(t, np.column_stack([r.min(1), r.max(1)]).ravel())
+
+    # ------------------------------------------------------------ playback
+
+    def on_space(self, event):
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox, ttk.Spinbox)):
+            return
+        self.toggle_play()
+        return "break"
+
+    def toggle_play(self):
+        if self.play_info:
+            self.stop_play()
+        else:
+            self.play_view()
+
+    def play_view(self):
+        """Play the visible part of the waveform, slowed down like tape (lower pitch),
+        with a playhead moving across the plot."""
+        if not self.shot or self.shot.res is None:
+            return
+        import sounddevice as sd
+        x, fs = self.shot.x, self.shot.fs
+        lo, hi = self.ax.get_xlim()
+        f0, f1 = self.full_range()
+        lo, hi = max(lo, f0), min(hi, f1)
+        i0 = int((lo / 1000 + st.PRE_TRIGGER) * fs)
+        i1 = int((hi / 1000 + st.PRE_TRIGGER) * fs)
+        seg = np.asarray(x[i0:i1], dtype=np.float64)
+        if len(seg) < 2:
+            return
+        speed = st.parse_speed(self.play_speed.get().rstrip("x"))
+        dur = len(seg) / fs / speed
+        if dur > MAX_PLAY_S:
+            self.status.set(f"That would play for {dur:.0f} s at {self.play_speed.get()}. "
+                            "Zoom in, or pick a faster speed.")
+            return
+        try:
+            fs_out = int(sd.query_devices(kind="output")["default_samplerate"])
+            n_out = max(2, int(dur * fs_out))
+            y = np.interp(np.linspace(0, len(seg) - 1, n_out), np.arange(len(seg)), seg)
+            y = (y * (0.9 / (np.abs(y).max() or 1.0))).astype(np.float32)  # bring quiet clicks up
+            sd.play(y, fs_out)
+            latency = sd.get_stream().latency
+        except Exception as e:
+            log.exception("Playback failed")
+            self.status.set(f"Playback failed: {e}")
+            return
+        self.play_info = (time.perf_counter() + latency, lo, hi, speed)
+        self.play_btn.configure(text="■ Stop")
+        self.status.set(f"Playing {hi - lo:.1f} ms at {self.play_speed.get()} ({dur:.1f} s).")
+        self.tick_playhead()
+
+    def tick_playhead(self):
+        if not self.play_info:
+            return
+        t0, lo, hi, speed = self.play_info
+        pos = lo + max(0.0, time.perf_counter() - t0) * 1000 * speed
+        ph = self.art.get("playhead")
+        if pos > hi or ph is None:
+            self.stop_play(finished=True)
+            return
+        ph.set_xdata([pos, pos])
+        ph.set_visible(True)
+        self.canvas.draw_idle()
+        self.root.after(30, self.tick_playhead)
+
+    def stop_play(self, finished=False):
+        if not finished:
+            try:
+                import sounddevice as sd
+                sd.stop()
+            except Exception:
+                pass
+        self.play_info = None
+        self.play_btn.configure(text="▶ Play view")
+        ph = self.art.get("playhead")
+        if ph is not None:
+            ph.set_visible(False)
+            self.canvas.draw_idle()
+
+    # ------------------------------------------------------------ plotting
 
     def apply_marks(self, final):
         shot = self.shot
         if shot.manual():
             shot.res = st.evaluate(shot.res["clicks"], None, shot.nominal, span=shot.marks)
             self.show_result(shot)
-            self.fill_clicks(shot)
-        self.plot(shot, keep_view=True)
         if not final:
+            # while dragging, only move the marker artists: keeps it smooth
+            self.update_marker_artists()
+            self.canvas.draw_idle()
             return
+        self.fill_clicks(shot)
+        self.plot(shot, keep_view=True)
         if shot.manual():
             self.update_history(shot)
             r = shot.res
@@ -712,61 +884,73 @@ class App:
         self.status.set("Markers cleared: back to automatic click detection.")
 
     def reanalyze_keep_view(self):
-        view = (self.ax.get_xlim(), self.ax.get_ylim())
-        self.analyze_shot(self.shot)
+        self.analyze_shot(self.shot, keep_view=True)
         self.update_history(self.shot)
-        self.ax.set_xlim(view[0]); self.ax.set_ylim(view[1])
-        self.canvas.draw_idle()
 
     def plot(self, shot, keep_view=False):
+        if self.play_info:
+            self.stop_play()
         ax = self.ax
-        view = (ax.get_xlim(), ax.get_ylim()) if keep_view else None
-        ax.clear()
-        x, fs, r = shot.x, shot.fs, shot.res
-        t_ms = (np.arange(len(x)) / fs - st.PRE_TRIGGER) * 1000
-        # min/max decimation keeps long captures fast to draw
-        n = len(x)
-        step = max(1, n // 4000)
-        if step > 1:
-            m = n // step
-            xr = x[: m * step].reshape(m, step)
-            tt = np.repeat(t_ms[: m * step : step], 2)
-            yy = np.column_stack([xr.min(1), xr.max(1)]).ravel()
-            ax.plot(tt, yy, lw=0.6, color="#3a5f9e")
-        else:
-            ax.plot(t_ms, x, lw=0.6, color="#3a5f9e")
+        view = (ax.get_xlim(), ax.get_ylim()) if keep_view and self.art else None
+        ax.clear()  # also drops the axes callbacks, so reconnect below
+        x, r = shot.x, shot.res
+        xt = ax.get_xaxis_transform()  # x in data, y in axes fractions
+        self.art = {"wave": ax.plot([], [], lw=0.6, color="#3a5f9e")[0]}
 
         pair = r["pair"]
         if pair:
-            a = (r["clicks"][pair[0]][0] - st.PRE_TRIGGER) * 1000
-            b = (r["clicks"][pair[1]][0] - st.PRE_TRIGGER) * 1000
+            a, b = (self._ms(r["clicks"][k][0]) for k in pair)
             ax.axvspan(min(a, b), max(a, b), color=VERDICT_COLORS.get(r["verdict"], "#777"), alpha=0.15)
-        top = float(np.abs(x).max()) or 1.0
         for k, (t, _db) in enumerate(r["clicks"]):
-            tm = (t - st.PRE_TRIGGER) * 1000
             on = pair and k in pair
-            ax.axvline(tm, color="#c8372d" if on else "#999", lw=1.2 if on else 0.8, ls="-" if on else "--")
-            ax.text(tm, top * 1.02, f"#{k + 1}", ha="center", va="bottom", fontsize=8,
-                    color="#c8372d" if on else "#666")
-        # hand-placed markers
-        if r.get("span"):
-            a, b = (self._ms(t) for t in r["span"])
-            ax.axvspan(a, b, color=VERDICT_COLORS.get(r["verdict"]) or "#3a5f9e", alpha=0.18)
-        for k, t in enumerate(shot.marks):
-            if t is not None:
-                ax.axvline(self._ms(t), color="#e07b00", lw=1.6)
-                ax.text(self._ms(t), -top * 1.08, "start" if k == 0 else "end", ha="center",
-                        va="bottom", fontsize=8, color="#e07b00", fontweight="bold")
+            ax.axvline(self._ms(t), color="#c8372d" if on else "#999", lw=1.2 if on else 0.8,
+                       ls="-" if on else "--")
+            ax.text(self._ms(t), 0.985, f"#{k + 1}", transform=xt, ha="center", va="top", fontsize=8,
+                    color="#c8372d" if on else "#666", clip_on=True)
+
+        # hand-placed markers and playhead: created once, moved by update_marker_artists()
+        self.art["span"] = ax.axvspan(0, 0, alpha=0.18, visible=False)
+        self.art["marks"] = [ax.axvline(0, color="#e07b00", lw=1.6, visible=False) for _ in range(2)]
+        self.art["mark_txt"] = [ax.text(0, 0.015, lbl, transform=xt, ha="center", va="bottom", fontsize=8,
+                                        color="#e07b00", fontweight="bold", visible=False, clip_on=True)
+                                for lbl in ("start", "end")]
+        self.art["playhead"] = ax.axvline(0, color="#2e9e4f", lw=1.4, visible=False)
+        self.update_marker_artists()
+
+        top = float(np.abs(x).max()) or 1.0
         if view:
             ax.set_xlim(view[0]); ax.set_ylim(view[1])
         else:
             ax.set_ylim(-top * 1.12, top * 1.12)
-            ax.set_xlim(t_ms[0], t_ms[-1])
+            ax.set_xlim(*self.full_range())
         ax.set_xlabel("time after trigger (ms)")
         ax.set_yticks([])
-        title = f"{shot.wav.name if shot.wav else ''}"
-        ax.set_title(title, fontsize=9, loc="left", color="#555")
+        ax.set_title(shot.wav.name if shot.wav else "", fontsize=9, loc="left", color="#555")
+        self.redecimate()
+        ax.callbacks.connect("xlim_changed", lambda _ax: self.redecimate())
+        if not view:  # new shot: make the toolbar's Home button return to this view
+            self.toolbar.update()
+            self.toolbar.push_current()
         self.canvas.draw_idle()
+
+    def update_marker_artists(self):
+        shot, a = self.shot, self.art
+        if not a or not shot:
+            return
+        for k, t in enumerate(shot.marks):
+            on = t is not None
+            a["marks"][k].set_visible(on)
+            a["mark_txt"][k].set_visible(on)
+            if on:
+                a["marks"][k].set_xdata([self._ms(t)] * 2)
+                a["mark_txt"][k].set_x(self._ms(t))
+        span = shot.res.get("span") if shot.res else None
+        a["span"].set_visible(bool(span))
+        if span:
+            lo, hi = (self._ms(t) for t in span)
+            a["span"].set_x(lo)
+            a["span"].set_width(hi - lo)
+            a["span"].set_facecolor(VERDICT_COLORS.get(shot.res["verdict"]) or "#3a5f9e")
 
     # ------------------------------------------------------------ close
 
