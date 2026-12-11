@@ -53,6 +53,7 @@ DETECTOR = [  # (field, label, tooltip-ish hint)
     ("floor", "Floor (x noise)", "minimum level as a multiple of the noise floor"),
     ("rel", "Rel (x loudest)", "minimum level as a fraction of the loudest click"),
     ("holdoff", "Hold-off (ms)", "minimum time between clicks"),
+    ("quiet", "Auto: stop after quiet (s)", "speed = auto: recording ends after this long without sound"),
 ]
 METER_W = 220
 METER_DB = 60        # meter range: -60..0 dBFS
@@ -161,6 +162,8 @@ class App:
         self.hold = (-120.0, 0.0)  # peak hold: (dBFS, time)
         self.clip_until = 0.0
         self.monitoring = False
+        self.recording = False  # triggered and recording (Enter finishes)
+        self.finish = threading.Event()
         self.draw_meter()
 
         # shot
@@ -388,7 +391,10 @@ class App:
 
     def toggle_arm(self):
         if self.worker and self.worker.is_alive() and not self.monitoring:
-            self.cancel()
+            if self.recording:
+                self.finish.set()  # end the recording now and keep it
+            else:
+                self.cancel()
         else:
             self.arm()
 
@@ -466,10 +472,13 @@ class App:
         self.arm_btn.configure(text="Cancel  (Esc)")
         self.status.set("Measuring room noise… wait for ARMED before firing.")
 
+        self.finish = finish = threading.Event()
+
         def work(sd):
-            x = st.capture(sd, args, args.rate, st.capture_window(nominal), stop=stop,
+            x = st.capture(sd, args, args.rate, nominal, stop=stop, finish=finish,
                            on_armed=lambda db, warn: self.uiq.put(("armed", (db, warn))),
-                           on_level=lambda db: self.uiq.put(("level", db)))
+                           on_level=lambda db: self.uiq.put(("level", db)),
+                           on_triggered=lambda q: self.uiq.put(("triggered", q)))
             self.uiq.put(("shot", Shot(x, args.rate, speed, nominal)))
         self.start_worker(work, "Arming: device %s, channel %s, %s Hz, speed %s"
                           % (args.device, args.channel, args.rate, speed))
@@ -485,6 +494,11 @@ class App:
                 kind, val = self.uiq.get_nowait()
                 if kind == "level":
                     level = val if level is None else max(level, val)  # loudest since last poll
+                elif kind == "triggered":
+                    self.recording = True
+                    self.arm_btn.configure(text="Finish now  (Enter)")
+                    self.status.set(f"RECORDING - stops after {val:.2f} s of quiet.  "
+                                    "Enter = finish now, Esc = discard.")
                 elif kind == "monitor_off":
                     self.monitoring = False
                     self.mon_btn.configure(text="Monitor input")
@@ -553,6 +567,7 @@ class App:
             c.create_line(px(db), 13, px(db), 16, fill="#888")
 
     def idle(self):
+        self.recording = False
         self.arm_btn.configure(text="Arm  (Enter)")
         self.mon_btn.configure(text="Monitor input")
         self.monitoring = False

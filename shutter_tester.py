@@ -211,7 +211,7 @@ def open_stream(sd, args, fs, callback):
     return sd.InputStream(**kw), pick, info["name"], api
 
 
-PRE_TRIGGER = 0.05   # seconds of audio kept before the trigger
+PRE_TRIGGER = 0.3    # seconds of audio kept before the trigger
 SETTLE = 0.15        # seconds ignored after the input opens (start-up pops)
 CALIBRATE = 0.5      # seconds of room noise measured to set the trigger
 MAX_TRIGGER_DB = -6  # the trigger is never set above this, so it can always be reached
@@ -261,18 +261,35 @@ def monitor(sd, args, fs, stop, on_level):
             on_level(20 * math.log10(float(np.abs(b).max()) + 1e-12))
 
 
-def capture(sd, args, fs, window, stop=None, on_armed=None, on_level=None):
-    """Wait for a click above the trigger level, return pre + post audio.
+MIN_AFTER = 0.2  # always record at least this long after the trigger
 
-    stop:     optional threading.Event; setting it raises Cancelled.
-    on_armed: called with (trigger level dBFS, warning or None) once armed.
-    on_level: called with each block's peak level (dBFS).
+
+def capture_limits(nominal, args):
+    """(quiet, longest): a capture ends after `quiet` seconds without sound, or at
+    `longest` seconds after the trigger. The quiet time must be longer than the
+    silence inside the exposure itself (between the two curtains)."""
+    if nominal is None:
+        quiet = args.quiet
+        return quiet, max(30.0, quiet * 3)
+    return nominal * 1.3 + 0.25, nominal * 3 + 3.0
+
+
+def capture(sd, args, fs, nominal, stop=None, finish=None, on_armed=None, on_level=None,
+            on_triggered=None):
+    """Wait for a click above the trigger level, record until the shutter has gone
+    quiet, return the audio (PRE_TRIGGER seconds before the trigger + the rest).
+
+    stop:         optional threading.Event; setting it raises Cancelled (audio discarded).
+    finish:       optional threading.Event; setting it ends the recording now, keeping it.
+    on_armed:     called with (trigger level dBFS, warning or None) once armed.
+    on_level:     called with each block's peak level (dBFS).
+    on_triggered: called with the quiet time (s) that will end the recording.
     Raises RuntimeError if the input stops delivering audio.
     """
     q = queue.Queue()
     stream, pick, _, _ = open_stream(sd, args, fs, lambda d, f, t, s: q.put(d.copy()))
     pre_n = int(fs * PRE_TRIGGER)
-    post_n = int(fs * window)
+    quiet_s, longest_s = capture_limits(nominal, args)
 
     def get():
         waited = 0.0
@@ -308,34 +325,42 @@ def capture(sd, args, fs, window, stop=None, on_armed=None, on_level=None):
             if warn:
                 print(f"  ! {warn}")
 
-        pre = np.zeros(0, dtype=np.float32)
+        pre = np.zeros(pre_n, dtype=np.float32)  # zero-padded so the trigger is always at PRE_TRIGGER
         while True:
             b = get()
             hit = np.flatnonzero(np.abs(b) > trig)
             if hit.size:
                 buf = [np.concatenate([pre, b[:hit[0]]])[-pre_n:], b[hit[0]:]]
-                got = len(buf[1])
                 break
             pre = np.concatenate([pre, b])[-pre_n:]
 
-        while got < post_n:
+        if on_triggered is not None:
+            on_triggered(quiet_s)
+        # Keep recording while there is sound. "Sound" = above half the trigger level,
+        # so ringing tails count as activity; the clip ends after quiet_s of silence.
+        active = trig / 2
+        got = len(buf[1])
+        loud = np.flatnonzero(np.abs(buf[1]) > active)
+        last_loud = int(loud[-1]) if loud.size else 0
+        quiet_n, min_n, max_n = int(fs * quiet_s), int(fs * MIN_AFTER), int(fs * longest_s)
+        while got < max_n and not (got >= min_n and got - last_loud >= quiet_n):
+            if finish is not None and finish.is_set():
+                break
             b = get()
+            loud = np.flatnonzero(np.abs(b) > active)
+            if loud.size:
+                last_loud = got + int(loud[-1])
             buf.append(b)
             got += len(b)
 
-    return np.concatenate(buf)[: pre_n + post_n]
-
-
-def capture_window(nominal):
-    """Seconds to record after the trigger."""
-    return 2.0 if nominal is None else max(0.5, nominal * 1.5 + 0.4)
+    return np.concatenate(buf)[: pre_n + max_n]
 
 
 def default_args(**kw):
     """Detector / capture settings with the CLI defaults (for use as a library)."""
     import types
     d = dict(device=None, channel=0, rate=96000, trigger=-30.0, highpass=1000.0,
-             jump=6.0, floor=8.0, rel=0.05, holdoff=1.0)
+             jump=6.0, floor=8.0, rel=0.05, holdoff=1.0, quiet=1.5)
     d.update(kw)
     return types.SimpleNamespace(**d)
 
@@ -371,7 +396,8 @@ def live(args):
             print("  Couldn't read that speed.")
             continue
 
-        x = capture(sd, args, fs, capture_window(nominal))
+        x = capture(sd, args, fs, nominal,
+                    on_triggered=lambda q: print(f"  Recording... stops after {q:.2f} s of quiet."))
 
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         tag = "unknown" if nominal is None else s.replace("/", "-")
@@ -423,6 +449,8 @@ def main():
     p.add_argument("--floor", type=float, default=8.0, help="min level as multiple of noise floor")
     p.add_argument("--rel", type=float, default=0.05, help="min level as fraction of loudest click")
     p.add_argument("--holdoff", type=float, default=1.0, help="min ms between clicks")
+    p.add_argument("--quiet", type=float, default=1.5,
+                   help="with an unknown speed (?), stop recording after this many seconds of quiet")
     args = p.parse_args()
 
     if args.list:

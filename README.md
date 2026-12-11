@@ -6,7 +6,7 @@ Shutter Tester listens to the shutter firing, finds each mechanical click (mirro
 
 ## Features
 
-- **Auto-trigger.** Arm it, fire the shutter, and the shot is captured. It measures the room noise first, so it won't trigger on background sound.
+- **Auto-trigger.** Arm it, fire the shutter, and the shot is captured. It measures the room noise first, so it won't trigger on background sound. It keeps 0.3 s from before the trigger, and keeps recording until the shutter has gone quiet. With a speed set, it waits longer than the exposure itself; in `auto` mode it waits for **Auto: stop after quiet** (1.5 s by default; raise it for exposures longer than 1 s). Press Enter during a recording to finish it early and keep it.
 - **Waveform view.** Each detected click is marked, and the measured span is shaded green, amber or red.
 - **Unknown speeds.** In `auto` mode it guesses the closest marked speed, which is handy for fixed-speed and point-and-shoot cameras. The clicks list shows the gap between each click and the next, and the speed that gap would mean.
 - **Zoom and pan the waveform.** Scroll the wheel to zoom around the cursor; Ctrl+wheel changes the height; drag with the middle button to pan; **Fit** shows the whole recording again. When you zoom in, the real samples are drawn.
