@@ -62,6 +62,10 @@ class Shot:
         self.wav, self.stamp = wav, stamp or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         self.res = None
         self.row = None  # history tree item id
+        self.marks = [None, None]  # hand-placed start / end (seconds from start of recording)
+
+    def manual(self):
+        return None not in self.marks
 
 
 class App:
@@ -185,6 +189,17 @@ class App:
         tb = NavigationToolbar2Tk(self.canvas, plot_frame, pack_toolbar=False)
         tb.update()
         tb.pack(side="bottom", fill="x")
+        self.toolbar = tb
+        mk = ttk.Frame(plot_frame)
+        mk.pack(side="bottom", fill="x")
+        ttk.Label(mk, foreground="#555",
+                  text="Measure by hand: left-click = start, right-click = end, drag a marker to move it. "
+                       "Zoom with the toolbar, then turn zoom off to place markers.").pack(side="left", padx=4)
+        ttk.Button(mk, text="Clear markers", command=self.clear_marks).pack(side="right")
+        self.drag = None  # index of the marker being dragged
+        self.canvas.mpl_connect("button_press_event", self.on_plot_press)
+        self.canvas.mpl_connect("motion_notify_event", self.on_plot_motion)
+        self.canvas.mpl_connect("button_release_event", self.on_plot_release)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self.draw_empty()
 
@@ -192,7 +207,7 @@ class App:
         left.add(hist, weight=2)
         cols = ("time", "nominal", "measured", "speed", "error", "verdict")
         self.hist = ttk.Treeview(hist, columns=cols, show="headings", height=6, selectmode="browse")
-        for c, w in zip(cols, (130, 80, 100, 80, 80, 90)):
+        for c, w in zip(cols, (110, 70, 140, 80, 80, 90)):
             self.hist.heading(c, text=c.capitalize())
             self.hist.column(c, width=w, anchor="center")
         for v, col in VERDICT_COLORS.items():
@@ -453,6 +468,8 @@ class App:
             messagebox.showerror("Detector", str(e))
             return
         shot.res = st.analyze(shot.x, shot.fs, shot.nominal, args)
+        if shot.manual():  # hand-placed markers win over the detector
+            shot.res = st.evaluate(shot.res["clicks"], None, shot.nominal, span=shot.marks)
         r = shot.res
         log.info("Analyzed %s: speed %s, %d clicks, pair %s, measured %s, stops %s, %s",
                  shot.wav, shot.speed, len(r["clicks"]), r["pair"],
@@ -481,7 +498,7 @@ class App:
         t = datetime.datetime.strptime(shot.stamp, "%Y%m%d_%H%M%S").strftime("%H:%M:%S") \
             if re.fullmatch(r"\d{8}_\d{6}", shot.stamp) else shot.stamp
         return (t, shot.speed,
-                st.fmt_ms(m) if m else "—",
+                (st.fmt_ms(m) + (" (manual)" if r.get("span") else "")) if m else "—",
                 st.fmt_speed(m) if m else "—",
                 f"{r['stops']:+.2f}" if r.get("stops") is not None else "—",
                 r.get("verdict") or ("no pair" if not m else f"≈ {r['guess'][0]}" if r.get("guess") else "—"))
@@ -553,14 +570,20 @@ class App:
 
     # ------------------------------------------------------------ display
 
-    def show(self, shot):
+    def show(self, shot, keep_view=False):
         self.shot = shot
-        r = shot.res
-        if r is None:
+        if shot.res is None:
             return
+        self.show_result(shot)
+        self.fill_clicks(shot)
+        self.plot(shot, keep_view)
+
+    def show_result(self, shot):
+        r = shot.res
         m = r["measured"]
         if m:
-            self.r_measured.configure(text=f"{st.fmt_ms(m)}   ({st.fmt_speed(m)})")
+            self.r_measured.configure(text=f"{st.fmt_ms(m)}   ({st.fmt_speed(m)})"
+                                           + ("   manual" if r.get("span") else ""))
         else:
             self.r_measured.configure(text="no pair found")
         g = r.get("guess")
@@ -585,6 +608,8 @@ class App:
             self.r_verdict.configure(text="—", bg=VERDICT_COLORS[None])
         self.r_notes.configure(text="\n".join(r["notes"]))
 
+    def fill_clicks(self, shot):
+        r = shot.res
         self._ignore_clicks = True
         self.clicks.delete(*self.clicks.get_children())
         t0 = r["clicks"][0][0] if r["clicks"] else 0
@@ -598,7 +623,6 @@ class App:
             self.clicks.insert("", "end", iid=str(k), values=(k + 1, "+" + st.fmt_ms(t - t0), f"{db:.1f}", gap),
                                tags=("pair",) if k in pair else ())
         self.root.after_idle(lambda: setattr(self, "_ignore_clicks", False))
-        self.plot(shot)
 
     def on_clicks_select(self, _e):
         if getattr(self, "_ignore_clicks", False) or not self.shot or not self.shot.res:
@@ -606,6 +630,7 @@ class App:
         sel = sorted(int(i) for i in self.clicks.selection())
         if len(sel) != 2:
             return
+        self.shot.marks = [None, None]
         self.shot.res = st.evaluate(self.shot.res["clicks"], tuple(sel), self.shot.nominal)
         self.update_history(self.shot)
         self.show(self.shot)
@@ -619,8 +644,83 @@ class App:
         self.ax.set_yticks([])
         self.canvas.draw_idle()
 
-    def plot(self, shot):
+    # ------------------------------------------------------------ hand-placed markers
+
+    def _ms(self, t):
+        return (t - st.PRE_TRIGGER) * 1000
+
+    def _near_marker(self, event):
+        """Index of the marker within a few pixels of the mouse, or None."""
+        for k, t in enumerate(self.shot.marks):
+            if t is not None:
+                px = self.ax.transData.transform((self._ms(t), 0))[0]
+                if abs(px - event.x) <= 6:
+                    return k
+        return None
+
+    def _event_time(self, event):
+        t = event.xdata / 1000 + st.PRE_TRIGGER
+        return min(max(t, 0.0), len(self.shot.x) / self.shot.fs)
+
+    def on_plot_press(self, event):
+        if (not self.shot or self.shot.res is None or event.inaxes is not self.ax
+                or self.toolbar.mode or event.button not in (1, 3)):
+            return
+        k = self._near_marker(event)
+        if k is None:
+            k = 0 if event.button == 1 else 1
+            self.shot.marks[k] = self._event_time(event)
+        self.drag = k
+        self.apply_marks(final=False)
+
+    def on_plot_motion(self, event):
+        if self.drag is None or event.inaxes is not self.ax or event.xdata is None:
+            return
+        self.shot.marks[self.drag] = self._event_time(event)
+        self.apply_marks(final=False)
+
+    def on_plot_release(self, _event):
+        if self.drag is None:
+            return
+        self.drag = None
+        self.apply_marks(final=True)
+
+    def apply_marks(self, final):
+        shot = self.shot
+        if shot.manual():
+            shot.res = st.evaluate(shot.res["clicks"], None, shot.nominal, span=shot.marks)
+            self.show_result(shot)
+            self.fill_clicks(shot)
+        self.plot(shot, keep_view=True)
+        if not final:
+            return
+        if shot.manual():
+            self.update_history(shot)
+            r = shot.res
+            log.info("Manual markers on %s: %.3f ms, stops %s", shot.wav, r["measured"] * 1000,
+                     f"{r['stops']:+.3f}" if r["stops"] is not None else None)
+            self.status.set(f"Measured by hand: {st.fmt_ms(r['measured'])}. "
+                            "Drag the markers to adjust, or Clear markers to go back to automatic.")
+        else:
+            self.status.set("Start marker placed. Right-click to place the end marker.")
+
+    def clear_marks(self):
+        if not self.shot or self.shot.res is None:
+            return
+        self.shot.marks = [None, None]
+        self.reanalyze_keep_view()
+        self.status.set("Markers cleared: back to automatic click detection.")
+
+    def reanalyze_keep_view(self):
+        view = (self.ax.get_xlim(), self.ax.get_ylim())
+        self.analyze_shot(self.shot)
+        self.update_history(self.shot)
+        self.ax.set_xlim(view[0]); self.ax.set_ylim(view[1])
+        self.canvas.draw_idle()
+
+    def plot(self, shot, keep_view=False):
         ax = self.ax
+        view = (ax.get_xlim(), ax.get_ylim()) if keep_view else None
         ax.clear()
         x, fs, r = shot.x, shot.fs, shot.res
         t_ms = (np.arange(len(x)) / fs - st.PRE_TRIGGER) * 1000
@@ -648,8 +748,20 @@ class App:
             ax.axvline(tm, color="#c8372d" if on else "#999", lw=1.2 if on else 0.8, ls="-" if on else "--")
             ax.text(tm, top * 1.02, f"#{k + 1}", ha="center", va="bottom", fontsize=8,
                     color="#c8372d" if on else "#666")
-        ax.set_ylim(-top * 1.12, top * 1.12)
-        ax.set_xlim(t_ms[0], t_ms[-1])
+        # hand-placed markers
+        if r.get("span"):
+            a, b = (self._ms(t) for t in r["span"])
+            ax.axvspan(a, b, color=VERDICT_COLORS.get(r["verdict"]) or "#3a5f9e", alpha=0.18)
+        for k, t in enumerate(shot.marks):
+            if t is not None:
+                ax.axvline(self._ms(t), color="#e07b00", lw=1.6)
+                ax.text(self._ms(t), -top * 1.08, "start" if k == 0 else "end", ha="center",
+                        va="bottom", fontsize=8, color="#e07b00", fontweight="bold")
+        if view:
+            ax.set_xlim(view[0]); ax.set_ylim(view[1])
+        else:
+            ax.set_ylim(-top * 1.12, top * 1.12)
+            ax.set_xlim(t_ms[0], t_ms[-1])
         ax.set_xlabel("time after trigger (ms)")
         ax.set_yticks([])
         title = f"{shot.wav.name if shot.wav else ''}"

@@ -126,20 +126,24 @@ def nearest_marked(t):
     return label, parse_speed(label), math.log2(t / parse_speed(label))
 
 
-def evaluate(clicks, pair, nominal):
-    """Measured time, error in stops and verdict for a chosen pair of clicks.
+def evaluate(clicks, pair, nominal, span=None):
+    """Measured time, error in stops and verdict for a chosen pair of clicks,
+    or for two hand-placed times (span=(t1, t2), in seconds) if given.
     Always includes 'guess': the closest marked speed to what was measured."""
-    res = dict(clicks=clicks, pair=pair, nominal=nominal, measured=None, guess=None,
-               stops=None, verdict=None, direction=None, notes=[])
-    if pair is None:
+    res = dict(clicks=clicks, pair=None if span else pair, span=None, nominal=nominal,
+               measured=None, guess=None, stops=None, verdict=None, direction=None, notes=[])
+    if span is not None:
+        res["span"] = (min(span), max(span))
+        measured = abs(span[1] - span[0])
+    elif pair is None:
         res["notes"].append("Need at least 2 clicks. Move the mic closer, or lower floor / jump.")
         return res
-    i, j = pair
-    measured = abs(clicks[j][0] - clicks[i][0])
+    else:
+        measured = abs(clicks[pair[1]][0] - clicks[pair[0]][0])
     res["measured"] = measured
     if measured > 0:
         res["guess"] = nearest_marked(measured)
-    if len(clicks) not in (2, 4):
+    if span is None and len(clicks) not in (2, 4):
         how = "the longest gap" if nominal is None else "the gap closest to the speed you set"
         res["notes"].append(f"{len(clicks)} clicks found, so the pair is a guess ({how}). "
                             "Check the gaps in the clicks list.")

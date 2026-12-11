@@ -9,7 +9,8 @@ Shutter Tester listens to the shutter firing, finds each mechanical click (mirro
 - **Auto-trigger.** Arm it, fire the shutter, and the shot is captured. It measures the room noise first, so it won't trigger on background sound.
 - **Waveform view.** Each detected click is marked, and the measured span is shaded green, amber or red.
 - **Unknown speeds.** In `auto` mode it guesses the closest marked speed, which is handy for fixed-speed and point-and-shoot cameras. The clicks list shows the gap between each click and the next, and the speed that gap would mean.
-- **Override the click pair.** If the detector picks the wrong pair of clicks, select the right two and it recalculates.
+- **Measure by hand.** If you can see the right points on the waveform, left-click the start and right-click the end, then drag either marker to fine-tune. Zoom in with the toolbar first for precision. **Clear markers** goes back to automatic detection.
+- **Override the click pair.** If the detector picks the wrong pair of clicks, select the right two in the clicks list and it recalculates.
 - **Detector tuning.** Adjust the detector and re-analyze the same shot without firing again.
 - **History.** Every shot this session is listed, coloured by verdict. Each one is saved as a WAV, so you can check it in Audacity, and logged to a CSV.
 - **Audio inputs.** Works with ASIO interfaces, as well as WASAPI, MME and WDM-KS inputs, at sample rates up to 192 kHz.
@@ -43,6 +44,7 @@ Settings, saved shots (`shots\`) and the log (`shutter_gui.log`) are kept next t
 | "Invalid sample rate" | The driver doesn't support that rate (ASIO4ALL often only runs at 44.1 or 48 kHz). Choose another rate. |
 | Too few clicks found | Move the mic closer. Or lower **Jump** or **Floor** and press **Re-analyze**. |
 | Too many clicks (echoes, ringing) | Raise **Hold-off** or **Jump**, or select the right pair by hand. |
+| The detector misses the real click | Place the start and end markers on the waveform yourself. |
 | Something else | Check `shutter_gui.log` next to the exe. |
 
 ## Command line
